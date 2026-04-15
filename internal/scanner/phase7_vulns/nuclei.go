@@ -85,6 +85,12 @@ func (n *NucleiRunner) Run(ctx context.Context, input *engine.PhaseInput, sink e
 
 	args = append(args, tc.ExtraArgs...)
 
+	// Authenticated scanning: inject workspace auth headers via nuclei's -H flag.
+	// CLIHeaders() returns ["-H", "K: V", "-H", ...] which nuclei's CLI understands.
+	for _, sess := range input.AuthSessions {
+		args = append(args, sess.CLIHeaders()...)
+	}
+
 	sink.LogLine(ctx, "stdout", fmt.Sprintf("Running nuclei on %d targets", len(targets)))
 
 	result, err := tools.RunToolWithProxy(ctx, "nuclei", args, input.ProxyURL, func(stream, line string) {

@@ -3,7 +3,7 @@ import { clsx } from 'clsx'
 import {
   Globe, Server, Code2, FileSearch, Cloud,
   Bug, Settings, Wrench, LayoutDashboard, List, Workflow,
-  Crosshair, Eye, Cpu, History, Search, Fingerprint, Camera, Key, Shield, Waypoints
+  Crosshair, Eye, Cpu, History, Search, Fingerprint, Camera, Key, Shield, Waypoints, Braces
 } from 'lucide-react'
 
 const mainNav = [
@@ -27,6 +27,7 @@ const workspaceNav = [
   { to: '/vulnerabilities', icon: Bug, label: 'Vulnerabilities' },
   { to: '/secrets', icon: Key, label: 'Secrets' },
   { to: '/urls', icon: FileSearch, label: 'URLs' },
+  { to: '/endpoint-schemas', icon: Braces, label: 'Endpoint Schemas' },
   { to: '/historical-urls', icon: History, label: 'Historical URLs' },
   { to: '/parameters', icon: List, label: 'Parameters' },
   { to: '/cloud', icon: Cloud, label: 'Cloud Assets' },

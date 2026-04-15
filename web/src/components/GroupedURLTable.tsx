@@ -1,6 +1,7 @@
 import { useState, useMemo, useCallback, useRef } from 'react'
 import { clsx } from 'clsx'
 import { ChevronRight, ChevronDown, FolderOpen, Folder, List, Network } from 'lucide-react'
+import { classifyURL, URL_KIND_STYLES, type URLKind } from '../utils/urlClassify'
 
 interface Props {
   data: any[]
@@ -10,6 +11,8 @@ interface Props {
   onClearSelection: () => void
   loading?: boolean
 }
+
+const KIND_ORDER: URLKind[] = ['page', 'asset', 'endpoint', 'external']
 
 interface URLGroup {
   path: string        // e.g. "/admin/api"
@@ -109,9 +112,26 @@ function StatusBadge({ code }: { code: number }) {
 export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onClearSelection, loading }: Props) {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set(['__all__']))
   const [viewMode, setViewMode] = useState<'grouped' | 'flat'>('grouped')
+  const [kindFilter, setKindFilter] = useState<URLKind | ''>('')
   const lastClickedRef = useRef<number>(-1)
 
-  const hostGroups = useMemo(() => buildGroupTree(data), [data])
+  // Kind counts across the full dataset — shown in pill labels so the user
+  // knows how many of each category exist even when filtered.
+  const kindCounts = useMemo(() => {
+    const c: Record<URLKind, number> = { page: 0, asset: 0, endpoint: 0, external: 0 }
+    for (const row of data) c[classifyURL(row)]++
+    return c
+  }, [data])
+
+  // Filter by kind BEFORE grouping so the tree/flat view only shows the
+  // selected category. This is what enables chaining by category: filter to
+  // "endpoints", click "all" at a host, send to nuclei.
+  const filteredData = useMemo(() => {
+    if (!kindFilter) return data
+    return data.filter((row) => classifyURL(row) === kindFilter)
+  }, [data, kindFilter])
+
+  const hostGroups = useMemo(() => buildGroupTree(filteredData), [filteredData])
 
   const toggleGroup = (key: string) => {
     setExpandedGroups((prev) => {
@@ -138,18 +158,18 @@ export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onCl
   }
 
   const handleFlatRowClick = useCallback((index: number, e: React.MouseEvent) => {
-    const id = data[index]?.id
+    const id = filteredData[index]?.id
     if (!id) return
     if (e.shiftKey && lastClickedRef.current >= 0) {
       const start = Math.min(lastClickedRef.current, index)
       const end = Math.max(lastClickedRef.current, index)
-      const rangeIds = data.slice(start, end + 1).map((r: any) => r.id)
+      const rangeIds = filteredData.slice(start, end + 1).map((r: any) => r.id)
       onSelectAll([...selectedIds, ...rangeIds])
     } else {
       onToggle(id)
     }
     lastClickedRef.current = index
-  }, [data, selectedIds, onToggle, onSelectAll])
+  }, [filteredData, selectedIds, onToggle, onSelectAll])
 
   if (loading) {
     return (
@@ -170,10 +190,65 @@ export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onCl
     )
   }
 
-  const allSelected = data.length > 0 && data.every((r: any) => selectedIds.has(r.id))
+  const allSelected = filteredData.length > 0 && filteredData.every((r: any) => selectedIds.has(r.id))
 
   return (
     <div className="bg-surface border border-border rounded-lg overflow-hidden flex flex-col">
+      {/* Kind filter pills — enables chaining by category (select all pages → ferox,
+          select all endpoints → nuclei, etc.). Click on a pill filters; click on
+          the "+ select" mini-button next to it adds all URLs of that kind to the
+          current selection without changing the visible filter. */}
+      <div className="flex items-center gap-1.5 px-3 py-2 border-b border-border bg-raised/20 flex-wrap">
+        <button
+          onClick={() => setKindFilter('')}
+          className={clsx(
+            'text-[10px] font-mono px-2 py-1 rounded border transition',
+            kindFilter === '' ? 'bg-accent/10 text-accent border-accent/40' : 'border-border text-muted hover:text-heading',
+          )}
+        >
+          all {data.length}
+        </button>
+        {KIND_ORDER.map((k) => {
+          const isActive = kindFilter === k
+          const disabled = kindCounts[k] === 0
+          return (
+            <div key={k} className="inline-flex items-center">
+              <button
+                onClick={() => setKindFilter(isActive ? '' : k)}
+                disabled={disabled}
+                className={clsx(
+                  'text-[10px] font-mono px-2 py-1 rounded-l border transition disabled:opacity-30 disabled:cursor-not-allowed',
+                  isActive
+                    ? URL_KIND_STYLES[k].replace('/10', '/15').replace('/30', '/50')
+                    : 'border-border text-muted hover:text-heading',
+                )}
+              >
+                {k}s {kindCounts[k]}
+              </button>
+              <button
+                onClick={() => {
+                  const ids = data.filter((r) => classifyURL(r) === k).map((r) => r.id)
+                  onSelectAll([...selectedIds, ...ids])
+                  // If the user is in a filtered view and selects URLs of a
+                  // different kind, those rows aren't visible — confusing
+                  // ("selected 32 but I see 0 checkmarks"). Auto-switch the
+                  // view to "all" so the selected rows are visible, matching
+                  // the mental model that +sel just selected them.
+                  if (kindFilter !== '' && kindFilter !== k && ids.length > 0) {
+                    setKindFilter('')
+                  }
+                }}
+                disabled={disabled}
+                className="text-[10px] font-mono px-1.5 py-1 rounded-r border border-l-0 border-border text-muted hover:text-accent hover:bg-accent/5 transition disabled:opacity-30 disabled:cursor-not-allowed"
+                title={`Add all ${k}s to selection`}
+              >
+                + sel
+              </button>
+            </div>
+          )
+        })}
+      </div>
+
       {/* Toolbar */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-raised/30">
         <div className="flex items-center gap-1">
@@ -199,7 +274,11 @@ export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onCl
           </button>
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono text-muted">{data.length} urls</span>
+          <span className="text-[10px] font-mono text-muted">
+            {filteredData.length}
+            {kindFilter && <span> / {data.length}</span>}
+            <span> urls</span>
+          </span>
           {viewMode === 'grouped' && (
             <>
               <button onClick={expandAll} className="text-[10px] font-mono text-muted hover:text-accent transition-colors">
@@ -213,9 +292,9 @@ export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onCl
           <input
             type="checkbox"
             checked={allSelected}
-            onChange={() => allSelected ? onClearSelection() : onSelectAll(data.map((r: any) => r.id))}
+            onChange={() => allSelected ? onClearSelection() : onSelectAll(filteredData.map((r: any) => r.id))}
             className="w-3.5 h-3.5 rounded border-border bg-deep accent-accent cursor-pointer"
-            title="Select all"
+            title="Select all currently visible"
           />
         </div>
       </div>
@@ -233,7 +312,7 @@ export function GroupedURLTable({ data, selectedIds, onToggle, onSelectAll, onCl
               </tr>
             </thead>
             <tbody>
-              {data.map((row: any, i: number) => (
+              {filteredData.map((row: any, i: number) => (
                 <tr
                   key={row.id}
                   onClick={(e) => handleFlatRowClick(i, e)}

@@ -44,6 +44,7 @@ export const api = {
   listSecrets: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/secrets${params}`),
   listScreenshots: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/screenshots${params}`),
   listCloudAssets: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/cloud-assets${params}`),
+  listEndpointSchemas: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/endpoint-schemas${params}`),
 
   // Auth Credentials
   listAuth: (wsId: string) => request<any[]>(`/workspaces/${wsId}/auth`),

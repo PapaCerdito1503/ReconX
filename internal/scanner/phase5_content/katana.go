@@ -25,6 +25,21 @@ func (k *KatanaRunner) Check() error          { return tools.CheckBinary("katana
 func (k *KatanaRunner) Run(ctx context.Context, input *engine.PhaseInput, sink engine.ResultSink) error {
 	targets := scanner.BuildHTTPTargets(input.Subdomains, input.Classifications, input.Workspace.Domain)
 
+	// Append discovered URLs as additional seed targets (e.g., URLs from a parent chain node).
+	// This lets katana crawl deeper when chained after tools like ffuf or feroxbuster.
+	if len(input.DiscoveredURLs) > 0 {
+		seen := make(map[string]bool, len(targets))
+		for _, t := range targets {
+			seen[t] = true
+		}
+		for _, u := range input.DiscoveredURLs {
+			if u.URL != "" && !seen[u.URL] {
+				seen[u.URL] = true
+				targets = append(targets, u.URL)
+			}
+		}
+	}
+
 	tmpDir := os.TempDir()
 	inputFile := filepath.Join(tmpDir, fmt.Sprintf("reconx-katana-%s.txt", input.ScanJobID))
 	defer os.Remove(inputFile)

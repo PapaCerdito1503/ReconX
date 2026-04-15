@@ -1,19 +1,26 @@
-import { useMemo, useRef, useState, type MouseEvent, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type DragEvent } from 'react'
 import { clsx } from 'clsx'
-import { Play, Pause, RotateCcw, Link2, Trash2 } from 'lucide-react'
+import { Play, Pause, RotateCcw, Link2, Trash2, Filter, RefreshCw, Plus, Minus, Maximize2, ChevronUp, ChevronDown } from 'lucide-react'
 import type { ChainRunState, NodeStatus, ReconEdge, ReconNode } from '../store/reconSession'
 import type { ToolRegistryEntry } from '../api/client'
+import { filterRegistry, hasFiltersFor } from '../utils/filterRegistry'
 
 interface Props {
   nodes: ReconNode[]
   edges: ReconEdge[]
   runState: ChainRunState
   tools: ToolRegistryEntry[]
+  // Tells the ChainBuilder what result type each parent node produces so the
+  // edge filter popover can show the right options. Derived from nodeOutputRef
+  // in ReconConsolePage. Missing entry = filter badge hidden for that edge.
+  parentResultType?: (nodeId: string) => string | undefined
   onAddNode: (toolName: string, x: number, y: number) => string
   onMoveNode: (nodeId: string, x: number, y: number) => void
   onRemoveNode: (nodeId: string) => void
   onConnectNodes: (from: string, to: string) => void
   onDisconnectEdge: (edgeId: string) => void
+  onSetEdgeFilter?: (edgeId: string, filter: string[] | undefined) => void
+  onRerunNode?: (nodeId: string) => void
   onStart: () => void
   onPause: () => void
   onResume: () => void
@@ -42,6 +49,9 @@ export function ChainBuilder({
   onRemoveNode,
   onConnectNodes,
   onDisconnectEdge,
+  onSetEdgeFilter,
+  onRerunNode,
+  parentResultType,
   onStart,
   onPause,
   onResume,
@@ -52,14 +62,155 @@ export function ChainBuilder({
   onAddToolAndLink,
 }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null)
+  // Inner transformed/sized layer. All node coordinates live in its
+  // un-scaled coordinate system, so getBoundingClientRect on this ref is
+  // the source of truth for mouse → content conversion regardless of scroll
+  // position or zoom level.
+  const contentRef = useRef<HTMLDivElement>(null)
   const [draggingNode, setDraggingNode] = useState<string | null>(null)
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 })
   const [selectedSourceNodeId, setSelectedSourceNodeId] = useState<string | null>(null)
   const [linkDragSourceId, setLinkDragSourceId] = useState<string | null>(null)
   const [hoveredTargetNodeId, setHoveredTargetNodeId] = useState<string | null>(null)
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null)
+  // Zoom state. 1 = 100%, clamped to [0.3, 2]. Pan is handled by native
+  // scrollbars on the outer container (cheaper and more accessible than a
+  // custom drag-to-pan implementation).
+  const [zoom, setZoom] = useState(1)
+
+  // Collapsed state persisted to localStorage so the user's preference
+  // survives reloads. Collapse frees vertical space for the results/logs
+  // panels below when the user is past the chain-editing phase.
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try { return localStorage.getItem('chainbuilder:collapsed') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { localStorage.setItem('chainbuilder:collapsed', collapsed ? '1' : '0') } catch {}
+  }, [collapsed])
+
+  // Content area sized to the bounding box of the current nodes plus a small
+  // amount of drop headroom. Intentionally tight — a large padding inflates
+  // the canvas (and therefore the whole section) even when nodes are clustered
+  // at the top. Horizontal gets more headroom than vertical because users
+  // typically chain left-to-right and need room to drop downstream tools.
+  const contentBounds = useMemo(() => {
+    const nodeWidth = 140
+    const nodeHeight = 80
+    const hPadding = 300 // room to the right for downstream drops
+    const vPadding = 80  // room below for one extra row of drops
+    let maxX = 600
+    let maxY = 120
+    for (const n of nodes) {
+      if (n.x + nodeWidth > maxX) maxX = n.x + nodeWidth
+      if (n.y + nodeHeight > maxY) maxY = n.y + nodeHeight
+    }
+    return { width: maxX + hPadding, height: maxY + vPadding }
+  }, [nodes])
+
+  // Derived canvas height — hugs the content and grows unbounded. When nodes
+  // extend far down, the whole ChainBuilder section grows and the page scrolls
+  // around it, instead of the canvas scrolling internally. Sibling columns
+  // mirror this height so the 3-column layout stays aligned.
+  // Floor of 360 keeps a usable canvas when empty.
+  const canvasHeight = useMemo(() => {
+    const desired = contentBounds.height * zoom + 24
+    return Math.max(360, desired)
+  }, [contentBounds.height, zoom])
+
+  // Convert a mouse event's clientX/Y to content-space coordinates. Accounts
+  // for scroll position AND zoom because `contentRect` reflects both.
+  const toContentCoords = useCallback((e: { clientX: number; clientY: number }) => {
+    const rect = contentRef.current?.getBoundingClientRect()
+    if (!rect) return { x: 0, y: 0 }
+    return {
+      x: (e.clientX - rect.left) / zoom,
+      y: (e.clientY - rect.top) / zoom,
+    }
+  }, [zoom])
+  // Which edge's filter popover is open. Null = no popover.
+  const [edgePopover, setEdgePopover] = useState<{ edgeId: string; x: number; y: number } | null>(null)
+  // Currently selected graph element — drives keyboard Delete behavior.
+  // Clicking a node or edge selects it; Escape or clicking canvas clears.
+  const [selected, setSelected] = useState<{ kind: 'node' | 'edge'; id: string } | null>(null)
+
+  // Keyboard shortcut: Delete / Backspace removes the selected element.
+  // We listen on window with a guard that ignores events when an input/textarea
+  // has focus so typing in the tool search doesn't delete the graph.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      if (!selected) return
+      e.preventDefault()
+      if (selected.kind === 'node') onRemoveNode(selected.id)
+      else onDisconnectEdge(selected.id)
+      setSelected(null)
+    }
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setSelected(null); setEdgePopover(null) }
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onEsc)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onEsc)
+    }
+  }, [selected, onRemoveNode, onDisconnectEdge])
+
+  // Throttle pointer updates with rAF to avoid re-render on every drag pixel
+  const pointerRef = useRef<{ x: number; y: number } | null>(null)
+  const rafRef = useRef<number>(0)
+  const updatePointerThrottled = useCallback((x: number, y: number) => {
+    pointerRef.current = { x, y }
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(() => {
+        setPointer(pointerRef.current)
+        rafRef.current = 0
+      })
+    }
+  }, [])
+  useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }, [])
 
   const toolList = useMemo(() => tools.filter((t) => t.available), [tools])
+
+  // Group the catalog by backend phase so tools with related purpose cluster
+  // together (passive recon, subdomains, ports, fingerprint, content, cloud,
+  // vulns). Backend already emits phase_name, so no frontend taxonomy to keep
+  // in sync.
+  const groupedTools = useMemo(() => {
+    const groups = new Map<number, { phase: number; name: string; tools: ToolRegistryEntry[] }>()
+    for (const t of toolList) {
+      const g = groups.get(t.phase)
+      if (g) g.tools.push(t)
+      else groups.set(t.phase, { phase: t.phase, name: t.phase_name, tools: [t] })
+    }
+    const sorted = Array.from(groups.values()).sort((a, b) => a.phase - b.phase)
+    for (const g of sorted) g.tools.sort((a, b) => a.name.localeCompare(b.name))
+    return sorted
+  }, [toolList])
+
+  // Per-phase collapse state, persisted so reloads remember which sections
+  // the user had closed. Stored as a comma-separated list of phase numbers.
+  const [collapsedPhases, setCollapsedPhases] = useState<Set<number>>(() => {
+    try {
+      const raw = localStorage.getItem('chainbuilder:catalog:collapsed') || ''
+      return new Set(raw.split(',').map((s) => Number(s)).filter((n) => !Number.isNaN(n)))
+    } catch { return new Set() }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem('chainbuilder:catalog:collapsed', Array.from(collapsedPhases).join(','))
+    } catch {}
+  }, [collapsedPhases])
+  const togglePhase = useCallback((phase: number) => {
+    setCollapsedPhases((prev) => {
+      const next = new Set(prev)
+      if (next.has(phase)) next.delete(phase)
+      else next.add(phase)
+      return next
+    })
+  }, [])
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const suggestedTargets = useMemo(() => {
     if (!selectedSourceNodeId) return []
@@ -85,16 +236,18 @@ export function ChainBuilder({
 
   const beginNodeDrag = (e: MouseEvent, node: ReconNode) => {
     e.preventDefault()
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    // Capture the offset between the mouse and the node's origin in content
+    // space, so zoom level doesn't warp what the user grabbed.
+    const mc = toContentCoords(e)
     setDraggingNode(node.id)
-    setDragOffset({ x: e.clientX - rect.left, y: e.clientY - rect.top })
+    setDragOffset({ x: mc.x - node.x, y: mc.y - node.y })
   }
 
   const handleCanvasMouseMove = (e: MouseEvent) => {
-    if (!draggingNode || !canvasRef.current) return
-    const rect = canvasRef.current.getBoundingClientRect()
-    const nextX = Math.max(8, e.clientX - rect.left - dragOffset.x)
-    const nextY = Math.max(8, e.clientY - rect.top - dragOffset.y)
+    if (!draggingNode) return
+    const mc = toContentCoords(e)
+    const nextX = Math.max(8, mc.x - dragOffset.x)
+    const nextY = Math.max(8, mc.y - dragOffset.y)
     onMoveNode(draggingNode, nextX, nextY)
   }
 
@@ -119,11 +272,10 @@ export function ChainBuilder({
     setLinkDragSourceId(null)
     setHoveredTargetNodeId(null)
     setPointer(null)
-    if (!canvasRef.current) return
-    const rect = canvasRef.current.getBoundingClientRect()
     const toolName = e.dataTransfer.getData('application/recon-tool')
     if (toolName) {
-      onAddNode(toolName, Math.max(8, e.clientX - rect.left - 70), Math.max(8, e.clientY - rect.top - 28))
+      const mc = toContentCoords(e)
+      onAddNode(toolName, Math.max(8, mc.x - 70), Math.max(8, mc.y - 28))
     }
   }
 
@@ -139,13 +291,32 @@ export function ChainBuilder({
 
   return (
     <div className="bg-surface border border-border rounded-lg overflow-hidden mb-3">
-      <div className="px-3 py-2 border-b border-border flex items-center justify-between">
-        <div>
-          <h3 className="text-[11px] font-mono uppercase tracking-wider text-heading">Chain Builder</h3>
-          <p className="text-[10px] font-mono text-muted">Drag tools into canvas and link output -&gt; input</p>
-          {connectionHint && <p className="text-[10px] font-mono text-medium mt-1">{connectionHint}</p>}
+      <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          {/* Collapse toggle — minimizes the canvas area to free vertical
+              space for results/logs. The header (title + controls + summary)
+              stays visible so the user can still Run/Pause/Reset and see how
+              big their chain is without expanding. */}
+          <button
+            onClick={() => setCollapsed((v) => !v)}
+            className="shrink-0 p-1 rounded border border-border hover:border-accent/40 text-muted hover:text-accent"
+            title={collapsed ? 'Expand canvas' : 'Collapse canvas'}
+          >
+            {collapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+          </button>
+          <div className="min-w-0">
+            <h3 className="text-[11px] font-mono uppercase tracking-wider text-heading">Chain Builder</h3>
+            {collapsed ? (
+              <p className="text-[10px] font-mono text-muted truncate">
+                {nodes.length} node{nodes.length === 1 ? '' : 's'}, {edges.length} edge{edges.length === 1 ? '' : 's'} — click ▾ to edit
+              </p>
+            ) : (
+              <p className="text-[10px] font-mono text-muted">Drag tools into canvas and link output -&gt; input</p>
+            )}
+            {connectionHint && !collapsed && <p className="text-[10px] font-mono text-medium mt-1">{connectionHint}</p>}
+          </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={runState === 'paused' ? onResume : onStart}
             className="px-2.5 py-1 rounded bg-accent/15 border border-accent/25 text-accent text-[10px] font-mono hover:bg-accent/25"
@@ -168,38 +339,126 @@ export function ChainBuilder({
         </div>
       </div>
 
-      <div className="grid grid-cols-[220px_1fr_210px] min-h-[280px]">
-        <div className="border-r border-border p-2 space-y-1 overflow-y-auto max-h-[360px]">
+      {/* Full editor — 3-column grid (palette/canvas/connections). Only
+          rendered when expanded so results below get vertical breathing room.
+          The graph state (nodes, edges) lives in the zustand store in the
+          parent, so unmounting this section doesn't destroy the chain —
+          re-expanding renders exactly what was there before. */}
+      {!collapsed && <>
+
+      <div className="grid grid-cols-[220px_1fr_210px]">
+        {/* Palette — outer div stretches with the grid so borders and background
+            run the full canvas height when the canvas grows. Inner div holds
+            the actual scrollable tool list, capped at a sane height so it
+            never tries to match a tall canvas — avoiding the "tons of dead
+            space between the last tool and the bottom" effect. */}
+        <div className="border-r border-border">
+          <div className="p-2 space-y-1 overflow-y-auto max-h-[520px]">
           <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1">Tool Catalog</div>
-          {toolList.map((tool) => (
-            <div
-              key={tool.name}
-              draggable
-              onDragStart={(e) => handlePaletteDragStart(e, tool.name)}
-              className="px-2 py-1.5 rounded border border-border hover:border-accent/40 hover:bg-raised/50 cursor-grab active:cursor-grabbing"
-              title="Drag to canvas"
-            >
-              <div className="text-[11px] font-mono text-heading">{tool.name}</div>
-              <div className="text-[9px] font-mono text-muted">{tool.phase_name}</div>
-            </div>
-          ))}
+          {groupedTools.map((group) => {
+            const isCollapsed = collapsedPhases.has(group.phase)
+            return (
+              <div key={group.phase} className="space-y-1">
+                <button
+                  onClick={() => togglePhase(group.phase)}
+                  className="w-full flex items-center justify-between px-1 py-0.5 text-[9px] font-mono text-muted uppercase tracking-wider hover:text-accent"
+                  title={isCollapsed ? 'Expand' : 'Collapse'}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {isCollapsed ? <ChevronDown size={9} /> : <ChevronUp size={9} />}
+                    {group.name}
+                  </span>
+                  <span className="text-muted/60">{group.tools.length}</span>
+                </button>
+                {!isCollapsed && group.tools.map((tool) => (
+                  <div
+                    key={tool.name}
+                    draggable
+                    onDragStart={(e) => handlePaletteDragStart(e, tool.name)}
+                    className="px-2 py-1.5 rounded border border-border hover:border-accent/40 hover:bg-raised/50 cursor-grab active:cursor-grabbing"
+                    title="Drag to canvas"
+                  >
+                    <div className="text-[11px] font-mono text-heading">{tool.name}</div>
+                    <div className="text-[9px] font-mono text-muted">{tool.phase_name}</div>
+                  </div>
+                ))}
+              </div>
+            )
+          })}
+          </div> {/* end inner scroll */}
         </div>
 
         <div
           ref={canvasRef}
-          className="relative bg-deep/30 overflow-hidden"
+          className="relative bg-deep/30 overflow-auto"
+          style={{ height: canvasHeight }}
+          onClick={() => { setSelected(null); setEdgePopover(null) }}
           onMouseMove={handleCanvasMouseMove}
           onMouseUp={handleCanvasMouseUp}
           onMouseLeave={handleCanvasMouseUp}
+          onWheel={(e) => {
+            // Ctrl/Cmd + wheel = zoom. Plain wheel falls through to native
+            // scroll (pan) so touchpad users can still navigate naturally.
+            if (!(e.ctrlKey || e.metaKey)) return
+            e.preventDefault()
+            setZoom((z) => Math.max(0.3, Math.min(2, z - e.deltaY * 0.0015)))
+          }}
           onDragOver={(e) => {
             e.preventDefault()
-            if (!canvasRef.current) return
-            const rect = canvasRef.current.getBoundingClientRect()
-            setPointer({ x: e.clientX - rect.left, y: e.clientY - rect.top })
+            const mc = toContentCoords(e)
+            updatePointerThrottled(mc.x, mc.y)
           }}
           onDrop={handleCanvasDrop}
         >
-          <svg className="absolute inset-0 pointer-events-none w-full h-full">
+          {/* Zoom controls overlay — fixed to the viewport so they're always
+              reachable no matter how the canvas is scrolled. */}
+          <div className="sticky top-2 left-2 z-30 inline-flex flex-col gap-0.5 bg-surface/90 border border-border rounded shadow p-0.5 w-fit"
+               style={{ float: 'left' }}>
+            <button
+              onClick={(e) => { e.stopPropagation(); setZoom((z) => Math.min(2, z + 0.1)) }}
+              className="p-1 rounded hover:bg-raised text-muted hover:text-accent"
+              title="Zoom in (Ctrl+scroll)"
+            >
+              <Plus size={11} />
+            </button>
+            <button
+              onClick={(e) => { e.stopPropagation(); setZoom((z) => Math.max(0.3, z - 0.1)) }}
+              className="p-1 rounded hover:bg-raised text-muted hover:text-accent"
+              title="Zoom out"
+            >
+              <Minus size={11} />
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                setZoom(1)
+                canvasRef.current?.scrollTo({ left: 0, top: 0, behavior: 'smooth' })
+              }}
+              className="p-1 rounded hover:bg-raised text-muted hover:text-accent"
+              title="Reset view (100%)"
+            >
+              <Maximize2 size={11} />
+            </button>
+            <div className="text-[9px] font-mono text-muted/70 text-center py-0.5">
+              {Math.round(zoom * 100)}%
+            </div>
+          </div>
+
+          {/* Inner layer — sized to fit existing nodes plus padding headroom.
+              Avoids the dead-zone of a fixed 4000×3000 area. Grows as nodes
+              move further right/down. Transform: scale applies zoom;
+              coordinates stay in the un-scaled content space. */}
+          <div
+            ref={contentRef}
+            className="relative"
+            style={{
+              width: contentBounds.width,
+              height: contentBounds.height,
+              transform: `scale(${zoom})`,
+              transformOrigin: '0 0',
+            }}
+          >
+          <svg className="absolute inset-0 w-full h-full" style={{ pointerEvents: 'none' }}>
           {edges.map((edge) => {
             const from = nodeMap.get(edge.from)
             const to = nodeMap.get(edge.to)
@@ -218,8 +477,15 @@ export function ChainBuilder({
                 : edgeClass === 'domain-fallback'
                   ? 'text-medium/70'
                   : 'text-failed/70'
+            const isSelected = selected?.kind === 'edge' && selected.id === edge.id
               return (
-                <path key={edge.id} d={d} stroke="currentColor" strokeWidth="1.5" fill="none" className={colorClass} />
+                <g key={edge.id} style={{ pointerEvents: 'auto' }}>
+                  {/* Invisible thick path acts as a hit target — real stroke is thin. */}
+                  <path d={d} stroke="transparent" strokeWidth="14" fill="none" style={{ cursor: 'pointer' }}
+                    onClick={(e) => { e.stopPropagation(); setSelected({ kind: 'edge', id: edge.id }) }}
+                  />
+                  <path d={d} stroke="currentColor" strokeWidth={isSelected ? '3' : '1.5'} fill="none" className={colorClass} />
+                </g>
               )
             })}
 
@@ -245,33 +511,160 @@ export function ChainBuilder({
             })()}
           </svg>
 
+          {/* Edge midpoint filter badges — only shown when the parent's result type
+              has filter options registered. Click opens a popover with type-specific
+              choices (pages/assets/endpoints for URLs, alive/dead for subdomains,
+              severity bands for secrets/vulns, etc.). */}
+          {edges.map((edge) => {
+            const from = nodeMap.get(edge.from)
+            const to = nodeMap.get(edge.to)
+            if (!from || !to) return null
+            const parentType = parentResultType?.(edge.from)
+            if (!parentType || !hasFiltersFor(parentType)) return null
+            const mx = (from.x + 140 + to.x) / 2
+            const my = (from.y + 28 + to.y + 28) / 2
+            const filters = edge.filter || []
+            const active = filters.length > 0
+            return (
+              <button
+                key={edge.id + ':badge'}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setSelected({ kind: 'edge', id: edge.id })
+                  setEdgePopover({ edgeId: edge.id, x: mx, y: my })
+                }}
+                className={clsx(
+                  'absolute z-10 -translate-x-1/2 -translate-y-1/2 rounded-full border text-[9px] font-mono px-1.5 py-0.5 transition',
+                  active
+                    ? 'bg-accent/20 text-accent border-accent/50'
+                    : 'bg-deep/80 text-muted border-border hover:text-accent hover:border-accent/40',
+                )}
+                style={{ left: mx, top: my }}
+                title={active ? `Filter: ${filters.join(', ')}` : `Filter ${parentType} passed to child`}
+              >
+                <span className="inline-flex items-center gap-0.5">
+                  <Filter size={9} />
+                  {active ? filters.length : ''}
+                </span>
+              </button>
+            )
+          })}
+
+          {/* Context-aware filter popover: reads filterRegistry[parentType] so
+              the choices match the data actually flowing through this edge. */}
+          {edgePopover && (() => {
+            const edge = edges.find((e) => e.id === edgePopover.edgeId)
+            if (!edge) return null
+            const parentType = parentResultType?.(edge.from)
+            if (!parentType) return null
+            const options = filterRegistry[parentType] || []
+            const current = new Set(edge.filter || [])
+            const toggle = (v: string) => {
+              const next = new Set(current)
+              if (next.has(v)) next.delete(v); else next.add(v)
+              onSetEdgeFilter?.(edge.id, next.size > 0 ? Array.from(next) : undefined)
+            }
+            return (
+              <div
+                className="absolute z-20 bg-surface border border-border rounded-md shadow-lg p-2 -translate-x-1/2"
+                style={{ left: edgePopover.x, top: edgePopover.y + 18, minWidth: 200 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="text-[9px] font-mono text-muted uppercase mb-1.5 flex items-center justify-between">
+                  <span>filter {parentType}</span>
+                  <button onClick={() => setEdgePopover(null)} className="hover:text-accent text-[10px]">×</button>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {options.map((opt) => (
+                    <label key={opt.value} className="flex items-center gap-2 text-[10px] font-mono cursor-pointer hover:text-heading">
+                      <input
+                        type="checkbox"
+                        checked={current.has(opt.value)}
+                        onChange={() => toggle(opt.value)}
+                        className="accent-accent w-3 h-3"
+                      />
+                      <span className={`px-1 rounded border ${opt.colorClass || ''}`}>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+                <p className="text-[9px] font-mono text-muted/60 mt-2 leading-snug">
+                  {current.size === 0
+                    ? `No filter: all ${parentType} from parent pass through.`
+                    : `Only ${Array.from(current).join(' + ')} pass to child.`}
+                </p>
+              </div>
+            )
+          })()}
+
           {nodes.length === 0 && (
             <div className="absolute inset-0 flex items-center justify-center text-[11px] font-mono text-muted/60">
               Drop tools here to build your chain
             </div>
           )}
 
-          {nodes.map((node) => (
+          {nodes.map((node) => {
+            const isSource = selectedSourceNodeId === node.id
+            const isOther = selectedSourceNodeId && !isSource
+            const compatClass = isOther ? getEdgeClass?.(selectedSourceNodeId!, node.id) : undefined
+            const isHovered = hoveredTargetNodeId === node.id
+            const isSelectedNode = selected?.kind === 'node' && selected.id === node.id
+            return (
             <div
               key={node.id}
               className={clsx(
-                'absolute w-[140px] rounded-md border shadow-sm select-none',
+                'absolute w-[140px] rounded-md border shadow-sm select-none transition-shadow',
                 statusClass[node.status],
-                selectedSourceNodeId && node.id !== selectedSourceNodeId && getEdgeClass?.(selectedSourceNodeId, node.id) === 'incompatible' && 'opacity-35',
-                selectedSourceNodeId && node.id !== selectedSourceNodeId && getEdgeClass?.(selectedSourceNodeId, node.id) === 'direct' && 'ring-1 ring-completed/50 bg-completed/5',
-                selectedSourceNodeId && node.id !== selectedSourceNodeId && getEdgeClass?.(selectedSourceNodeId, node.id) === 'domain-fallback' && 'ring-1 ring-medium/50 bg-medium/5',
-                hoveredTargetNodeId === node.id && 'ring-2 ring-accent/60'
+                isOther && compatClass === 'incompatible' && 'opacity-35',
+                isOther && compatClass === 'direct' && 'ring-1 ring-completed/50 bg-completed/5',
+                isOther && compatClass === 'domain-fallback' && 'ring-1 ring-medium/50 bg-medium/5',
+                isHovered && 'ring-2 ring-accent/60 shadow-md shadow-accent/20',
+                isSelectedNode && 'ring-2 ring-accent shadow-md shadow-accent/30',
+                // Dashed outline on compatible nodes during link drag for larger visual target
+                linkDragSourceId && !isSource && compatClass && compatClass !== 'incompatible' && !isHovered && 'ring-1 ring-dashed ring-accent/30'
               )}
               style={{ left: node.x, top: node.y }}
+              onClick={(e) => { e.stopPropagation(); setSelected({ kind: 'node', id: node.id }) }}
+              // Whole-node drop zone for edge connections
+              onDragOver={(e) => {
+                const src = linkDragSourceId
+                if (!src || src === node.id) return
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onDragEnter={(e) => {
+                if (!linkDragSourceId || linkDragSourceId === node.id) return
+                e.stopPropagation()
+                setHoveredTargetNodeId(node.id)
+              }}
+              onDragLeave={(e) => {
+                // Only clear if truly leaving the node (not entering a child)
+                const related = e.relatedTarget as HTMLElement | null
+                if (related && (e.currentTarget as HTMLElement).contains(related)) return
+                setHoveredTargetNodeId((prev) => (prev === node.id ? null : prev))
+              }}
+              onDrop={(e) => handleTargetDrop(e, node.id)}
             >
               <div
                 className="px-2 py-1 border-b border-border/40 cursor-move flex items-center justify-between"
-                onMouseDown={(e) => beginNodeDrag(e, node)}
+                onMouseDown={(ev) => beginNodeDrag(ev, node)}
               >
                 <span className="text-[10px] font-mono truncate">{node.toolName}</span>
-                <button onClick={() => onRemoveNode(node.id)} className="text-muted hover:text-failed" title="Remove node">
-                  <Trash2 size={11} />
-                </button>
+                <div className="flex items-center gap-1">
+                  {/* Re-run button: visible when the node finished (completed/failed) and
+                      a handler is wired. Re-executes the tool with the same inputs. */}
+                  {onRerunNode && (node.status === 'completed' || node.status === 'failed') && (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); onRerunNode(node.id) }}
+                      className="text-muted hover:text-accent"
+                      title="Re-run this node"
+                    >
+                      <RefreshCw size={10} />
+                    </button>
+                  )}
+                  <button onClick={(e) => { e.stopPropagation(); onRemoveNode(node.id) }} className="text-muted hover:text-failed" title="Remove node">
+                    <Trash2 size={11} />
+                  </button>
+                </div>
               </div>
               <div className="px-2 py-1 text-[9px] font-mono text-muted flex items-center justify-between">
                 <span>{node.status}</span>
@@ -279,35 +672,37 @@ export function ChainBuilder({
               </div>
               <div className="px-1.5 pb-1.5 flex items-center justify-between">
                 <div
-                  className="w-4 h-4 rounded-full border border-border bg-elevated text-muted flex items-center justify-center"
-                  onDragOver={(e) => e.preventDefault()}
-                  onDragEnter={() => setHoveredTargetNodeId(node.id)}
-                  onDragLeave={() => setHoveredTargetNodeId((prev) => (prev === node.id ? null : prev))}
-                  onDrop={(e) => handleTargetDrop(e, node.id)}
-                  title="Input (drop connection)"
+                  className="w-5 h-5 rounded-full border border-border bg-elevated text-muted flex items-center justify-center"
+                  title="Input (drop connection here or on node)"
                 >
-                  <Link2 size={9} />
+                  <Link2 size={10} />
                 </div>
                 <div
                   draggable
-                  onDragStart={(e) => handleOutputDragStart(e, node.id)}
+                  onDragStart={(ev) => handleOutputDragStart(ev, node.id)}
                   onDragEnd={() => {
                     setLinkDragSourceId(null)
                     setHoveredTargetNodeId(null)
                     setPointer(null)
                   }}
                   onClick={() => setSelectedSourceNodeId(node.id)}
-                  className="w-4 h-4 rounded-full border border-accent/40 bg-accent/15 text-accent flex items-center justify-center cursor-crosshair"
-                  title="Output (drag to input)"
+                  className="w-5 h-5 rounded-full border border-accent/40 bg-accent/15 text-accent flex items-center justify-center cursor-crosshair"
+                  title="Output (drag to target node)"
                 >
-                  <Link2 size={9} />
+                  <Link2 size={10} />
                 </div>
               </div>
             </div>
-          ))}
+            )
+          })}
+          </div> {/* end contentRef wrapper */}
         </div>
 
-        <div className="border-l border-border p-2 space-y-1 overflow-y-auto max-h-[360px]">
+        {/* Connections panel — outer stretches to match the canvas row height
+            (keeps the left border continuous). Inner scroll container caps
+            its own height so long connection lists don't inflate the column. */}
+        <div className="border-l border-border">
+          <div className="p-2 space-y-1 overflow-y-auto max-h-[520px]">
           <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1">Connections</div>
           {selectedSourceNodeId && (
             <div className="px-2 py-1.5 rounded border border-border bg-raised/30 mb-2">
@@ -398,8 +793,10 @@ export function ChainBuilder({
               </div>
             )
           })}
+          </div> {/* end inner scroll */}
         </div>
       </div>
+      </>}
     </div>
   )
 }

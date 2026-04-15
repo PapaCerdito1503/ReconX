@@ -77,6 +77,7 @@ func (s *Server) NewRouter() *chi.Mux {
 				r.Get("/cloud-assets", s.listCloudAssets)
 				r.Get("/secrets", s.listSecrets)
 				r.Get("/classifications", s.listClassifications)
+				r.Get("/endpoint-schemas", s.listEndpointSchemas)
 				r.Get("/export", s.exportWorkspace)
 
 				// Auth Credentials

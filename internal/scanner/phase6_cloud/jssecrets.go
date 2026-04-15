@@ -15,9 +15,11 @@ import (
 )
 
 // JSSecretsRunner scans JavaScript files for hardcoded secrets using regex patterns.
-type JSSecretsRunner struct {
-	authSessions []*httpkit.AuthSession
-}
+//
+// Registered as a singleton, so never add mutable fields — concurrent Run() calls
+// would race. Per-scan state (like auth sessions) must be threaded through as
+// function parameters, not stored on the struct.
+type JSSecretsRunner struct{}
 
 func (j *JSSecretsRunner) Name() string         { return "js_secrets" }
 func (j *JSSecretsRunner) Phase() engine.PhaseID { return engine.PhaseCloud }
@@ -28,26 +30,26 @@ func (j *JSSecretsRunner) Run(ctx context.Context, input *engine.PhaseInput, sin
 
 	sink.LogLine(ctx, "stdout", fmt.Sprintf("Scanning JS for secrets on %d targets", len(targets)))
 	client := httpkit.NewClient(input.Config)
-	j.authSessions = input.AuthSessions
+	authSessions := input.AuthSessions
 
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		j.scanTarget(ctx, client, target, sink)
+		j.scanTarget(ctx, client, target, sink, authSessions)
 	}
 
 	return nil
 }
 
-func (j *JSSecretsRunner) scanTarget(ctx context.Context, client *httpkit.Client, target string, sink engine.ResultSink) {
+func (j *JSSecretsRunner) scanTarget(ctx context.Context, client *httpkit.Client, target string, sink engine.ResultSink, authSessions []*httpkit.AuthSession) {
 	// Fetch main page to find JS files
 	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
-	for _, sess := range j.authSessions {
+	for _, sess := range authSessions {
 		sess.ApplyToRequest(req)
 	}
 
@@ -90,7 +92,7 @@ func (j *JSSecretsRunner) scanTarget(ctx context.Context, client *httpkit.Client
 		if err != nil {
 			continue
 		}
-		for _, sess := range j.authSessions {
+		for _, sess := range authSessions {
 			sess.ApplyToRequest(req)
 		}
 		resp, err := client.Do(req)
@@ -129,10 +131,10 @@ func (j *JSSecretsRunner) scanContent(ctx context.Context, sourceURL, content st
 	for _, sp := range secretPatterns {
 		matches := sp.pattern.FindAllString(content, 5) // Limit matches per pattern
 		for _, match := range matches {
-			// Truncate long matches
+			// Hard cap as safety net for runaway regex, but keep full JWTs/keys/tokens.
 			value := match
-			if len(value) > 100 {
-				value = value[:100] + "..."
+			if len(value) > 8192 {
+				value = value[:8192] + "...[truncated]"
 			}
 
 			// Get context (surrounding text)
@@ -151,7 +153,11 @@ func (j *JSSecretsRunner) scanContent(ctx context.Context, sourceURL, content st
 				Severity:   sp.severity,
 			})
 
-			sink.LogLine(ctx, "stdout", fmt.Sprintf("[!] %s found in %s: %s", sp.name, sourceURL, value[:min(len(value), 30)]))
+			preview := value
+			if len(preview) > 30 {
+				preview = preview[:30] + "…"
+			}
+			sink.LogLine(ctx, "stdout", fmt.Sprintf("[!] %s found in %s: %s", sp.name, sourceURL, preview))
 		}
 	}
 }

@@ -11,7 +11,7 @@ import { SecretsPage } from './pages/SecretsPage'
 import {
   URLsPage, CloudAssetsPage, ScreenshotsPage,
   DNSPage, WhoisPage, HistoricalURLsPage,
-  ParametersPage, ClassificationsPage
+  ParametersPage, ClassificationsPage, EndpointSchemasPage
 } from './pages/GenericResultPage'
 import { WorkflowsPage } from './pages/WorkflowsPage'
 import { ToolsPage } from './pages/ToolsPage'
@@ -42,6 +42,7 @@ export default function App() {
           <Route path="/workspace/:workspaceId/dns" element={<DNSPage />} />
           <Route path="/workspace/:workspaceId/whois" element={<WhoisPage />} />
           <Route path="/workspace/:workspaceId/urls" element={<URLsPage />} />
+          <Route path="/workspace/:workspaceId/endpoint-schemas" element={<EndpointSchemasPage />} />
           <Route path="/workspace/:workspaceId/historical-urls" element={<HistoricalURLsPage />} />
           <Route path="/workspace/:workspaceId/parameters" element={<ParametersPage />} />
           <Route path="/workspace/:workspaceId/classifications" element={<ClassificationsPage />} />

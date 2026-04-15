@@ -12,6 +12,64 @@ import { SessionTimeline } from '../components/SessionTimeline'
 import { AuthModal } from '../components/AuthModal'
 import { ChainBuilder } from '../components/ChainBuilder'
 import { Crosshair, Zap, Square } from 'lucide-react'
+import { classifyURL, URL_KIND_STYLES } from '../utils/urlClassify'
+import { computeTagsForRow, hasFiltersFor } from '../utils/filterRegistry'
+
+// URL kind classification + pill. Shared utility lives in utils/urlClassify —
+// the pill is local here because styling is view-specific.
+function URLSourcePill({ row }: { row: any }) {
+  const source = String(row.source || 'unknown')
+  let label = source
+  if (source.startsWith('ext:')) label = source.slice(4)
+  else if (source.includes(':')) label = source.replace(':', ' · ')
+  const kind = classifyURL(row)
+  return (
+    <span className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${URL_KIND_STYLES[kind]}`}>
+      {label}
+    </span>
+  )
+}
+
+// Full-value secret cell with copy button. Secrets are often JWTs / long tokens
+// that were being cut at 40 chars, making them useless. Show the full value
+// wrapped, with a copy-to-clipboard action for convenience.
+function SecretValueCell({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false)
+  if (!value) return <span className="text-muted text-xs">—</span>
+
+  // Legacy data stored before the backend truncation fix ends in "..." literally.
+  // Flag it so the user knows re-scanning is needed to see the full value.
+  const isLegacyTruncated = value.endsWith('...') || value.endsWith('...[truncated]')
+
+  const copy = async (e: React.MouseEvent) => {
+    e.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1200)
+    } catch {}
+  }
+
+  return (
+    <div className="flex items-start gap-1.5 max-w-md">
+      <code
+        onClick={copy}
+        title={isLegacyTruncated ? 'Click to copy (value was truncated at scan time — re-run the tool for the full secret)' : 'Click to copy'}
+        className="text-failed bg-failed/10 hover:bg-failed/20 px-1.5 py-0.5 rounded break-all whitespace-pre-wrap flex-1 text-xs leading-relaxed cursor-pointer transition"
+      >
+        {value}
+        {isLegacyTruncated && <span className="ml-1 text-[10px] font-mono text-warning/80">[cut]</span>}
+      </code>
+      <button
+        onClick={copy}
+        title="Copy full value"
+        className="shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded border border-border hover:bg-raised text-muted hover:text-heading transition"
+      >
+        {copied ? '✓ copied' : 'copy'}
+      </button>
+    </div>
+  )
+}
 
 // Column definitions per result type
 // Default sort column per result type (alphabetical grouping)
@@ -69,7 +127,7 @@ const columnDefs: Record<string, { columns: any[]; getId: (row: any) => string }
           return <span className={color}>{code || '—'}</span>
         },
       },
-      { key: 'source', label: 'Source', mono: true, className: 'text-muted' },
+      { key: 'source', label: 'Source', render: (r: any) => <URLSourcePill row={r} /> },
     ],
   },
   technologies: {
@@ -99,7 +157,7 @@ const columnDefs: Record<string, { columns: any[]; getId: (row: any) => string }
     getId: (r) => r.id,
     columns: [
       { key: 'secret_type', label: 'Type', mono: true },
-      { key: 'value', label: 'Value', mono: true, render: (r: any) => <span className="text-failed bg-failed/10 px-1 rounded">{(r.value || '').slice(0, 40)}</span> },
+      { key: 'value', label: 'Value', mono: true, render: (r: any) => <SecretValueCell value={r.value || ''} /> },
       { key: 'source', label: 'Source', mono: true, className: 'text-muted' },
     ],
   },
@@ -324,6 +382,7 @@ export function ReconConsolePage() {
     toggleSelected, selectAll, clearSelection,
     setSelectedDataType, reset,
     addNode, removeNode, connectNodes, disconnectNodes, moveNode, updateNode,
+    setEdgeFilter,
     setChainRunState, startChain, pauseChain, resumeChain, resetChain,
   } = useReconSession()
 
@@ -338,8 +397,14 @@ export function ReconConsolePage() {
   const prevWorkspaceRef = useRef(workspaceId)
   const nodeStepRef = useRef<Record<string, string>>({})
   const stepNodeRef = useRef<Record<string, string>>({})
-  const nodeOutputRef = useRef<Record<string, { resultType: string; ids: string[]; hostnames: string[] }>>({})
+  // tagsById is populated for any result type that has filter options in
+  // utils/filterRegistry. Edge filters apply as set-intersection between
+  // edge.filter values and tagsById[id] for each row — zero-cost lookup at
+  // resolve time. Types without registered filters leave it undefined (edge
+  // filter badge hidden in the UI).
+  const nodeOutputRef = useRef<Record<string, { resultType: string; ids: string[]; hostnames: string[]; tagsById?: Record<string, string[]> }>>({})
   const schedulingRef = useRef(false)
+  const processedEventIndexRef = useRef(0)
 
   const loadResults = useCallback(async (type: string, sort?: string, order?: 'asc' | 'desc', scanJobId?: string) => {
     if (!workspaceId || !fetchMap[type]) return
@@ -419,8 +484,17 @@ export function ReconConsolePage() {
       if (!parentOutput) continue
       const key = targetFilterKeyByType[parentOutput.resultType]
       if (!key || !tool.accepts.includes(parentOutput.resultType)) continue
+      // If the edge has a filter set (e.g. ["endpoint"] for URLs or
+      // ["critical"] for secrets), pass only IDs whose tags intersect the
+      // filter values. tagsById is populated at scan-complete time for any
+      // result type registered in utils/filterRegistry.
+      let ids = parentOutput.ids
+      if (edge.filter && edge.filter.length > 0 && parentOutput.tagsById) {
+        const allow = new Set<string>(edge.filter)
+        ids = ids.filter((id) => (parentOutput.tagsById![id] || []).some((t) => allow.has(t)))
+      }
       if (!merged[key]) merged[key] = []
-      merged[key].push(...parentOutput.ids)
+      merged[key].push(...ids)
       mergedHosts.push(...parentOutput.hostnames)
     }
     // Host bridge allows chaining outputs that carry host context into tools
@@ -530,6 +604,7 @@ export function ReconConsolePage() {
       nodeStepRef.current = {}
       stepNodeRef.current = {}
       nodeOutputRef.current = {}
+      processedEventIndexRef.current = 0
     }
   }, [workspaceId, reset])
 
@@ -758,21 +833,35 @@ export function ReconConsolePage() {
     }
   }, [graph.runState, graph.nodes, setChainRunState, setState])
 
-  // Watch for scan events to update timeline
+  // Watch for scan events to update timeline.
+  // Process ALL new events since last render, not just the last one,
+  // to avoid dropping events during WebSocket bursts.
   useEffect(() => {
-    const lastEvent = events[events.length - 1]
-    if (!lastEvent) return
+    if (events.length === 0) {
+      processedEventIndexRef.current = 0
+      return
+    }
+    let startIdx = processedEventIndexRef.current
+    // Events array is capped at ~201 items (store slices at -200).
+    // If our index exceeds the array, reset to only process the newest event.
+    if (startIdx >= events.length) {
+      startIdx = Math.max(0, events.length - 1)
+    }
+    const newEvents = events.slice(startIdx)
+    processedEventIndexRef.current = events.length
 
-    if (lastEvent.type === 'scan.log_line' && lastEvent.scan_job_id) {
+    for (const ev of newEvents) {
+
+    if (ev.type === 'scan.log_line' && ev.scan_job_id) {
       const selectedStep = currentStepIndex >= 0 ? steps[currentStepIndex] : null
-      if (selectedStep?.scanJobId === lastEvent.scan_job_id) {
-        const data = (lastEvent.data || {}) as any
+      if (selectedStep?.scanJobId === ev.scan_job_id) {
+        const data = (ev.data || {}) as any
         if (typeof data.line === 'string' && data.line.length > 0) {
           setScanLogs((prev) => {
             const next = [...prev, {
               stream: data.stream || 'stdout',
               line: data.line,
-              timestamp: String(lastEvent.timestamp || ''),
+              timestamp: String(ev.timestamp || ''),
             }]
             return next.length > 600 ? next.slice(next.length - 600) : next
           })
@@ -780,10 +869,10 @@ export function ReconConsolePage() {
       }
     }
 
-    if (lastEvent.type === 'result.new_url' && lastEvent.scan_job_id) {
-      const runningStep = steps.find((s) => s.status === 'running' && s.scanJobId === lastEvent.scan_job_id)
+    if (ev.type === 'result.new_url' && ev.scan_job_id) {
+      const runningStep = steps.find((s) => s.status === 'running' && s.scanJobId === ev.scan_job_id)
       if (runningStep && (runningStep.resultType === 'urls' || runningStep.resultType === 'historical_urls')) {
-        const incoming = lastEvent.data as any
+        const incoming = ev.data as any
         if (incoming && typeof incoming.url === 'string') {
           setSelectedDataType(runningStep.resultType)
           setResultData((prev) => {
@@ -798,95 +887,138 @@ export function ReconConsolePage() {
     }
 
     // Capture the real scan_job_id from engine's scan.started event
-    if (lastEvent.type === 'scan.started' && lastEvent.tool_name && lastEvent.scan_job_id) {
-      const currentStep = steps.find((s) => s.status === 'running' && s.scanJobId === lastEvent.scan_job_id)
-        || steps.find((s) => s.status === 'running' && s.toolName === lastEvent.tool_name && !s.scanJobId)
-      if (currentStep && currentStep.scanJobId !== lastEvent.scan_job_id) {
-        updateStep(currentStep.id, { scanJobId: lastEvent.scan_job_id })
+    if (ev.type === 'scan.started' && ev.tool_name && ev.scan_job_id) {
+      const currentStep = steps.find((s) => s.status === 'running' && s.scanJobId === ev.scan_job_id)
+        || steps.find((s) => s.status === 'running' && s.toolName === ev.tool_name && !s.scanJobId)
+      if (currentStep && currentStep.scanJobId !== ev.scan_job_id) {
+        updateStep(currentStep.id, { scanJobId: ev.scan_job_id })
         const nodeId = stepNodeRef.current[currentStep.id]
-        if (nodeId) updateNode(nodeId, { scanJobId: lastEvent.scan_job_id })
-        loadScanLogs(lastEvent.scan_job_id)
+        if (nodeId) updateNode(nodeId, { scanJobId: ev.scan_job_id })
+        loadScanLogs(ev.scan_job_id)
       }
     }
 
-    if (lastEvent.type === 'scan.completed' && lastEvent.tool_name) {
-      const currentStep = (lastEvent.scan_job_id
-        ? steps.find((s) => s.status === 'running' && s.scanJobId === lastEvent.scan_job_id)
-        : undefined) || steps.find((s) => s.status === 'running' && s.toolName === lastEvent.tool_name)
+    if (ev.type === 'scan.completed' && ev.tool_name) {
+      const currentStep = (ev.scan_job_id
+        ? steps.find((s) => s.status === 'running' && s.scanJobId === ev.scan_job_id)
+        : undefined) || steps.find((s) => s.status === 'running' && s.toolName === ev.tool_name)
       if (currentStep) {
-        const scanJobId = lastEvent.scan_job_id || currentStep.scanJobId
-        const resultType = primaryResultType(lastEvent.tool_name)
+        const scanJobId = ev.scan_job_id || currentStep.scanJobId
+        const resultType = primaryResultType(ev.tool_name)
         updateStep(currentStep.id, {
           status: 'completed',
-          resultCount: lastEvent.data?.result_count || 0,
+          resultCount: ev.data?.result_count || 0,
           scanJobId,
         })
         const nodeId = stepNodeRef.current[currentStep.id]
         if (nodeId) {
+          // Keep node in 'running' state until we fetch its output data.
+          // This prevents scheduleGraph from launching children before
+          // nodeOutputRef is populated (race condition fix).
           updateNode(nodeId, {
-            status: 'completed',
-            resultCount: lastEvent.data?.result_count || 0,
+            resultCount: ev.data?.result_count || 0,
             scanJobId,
             resultType,
           })
           if (workspaceId && scanJobId) {
-            void fetchAllResultPages(workspaceId, resultType, defaultSortMap[resultType], 'ASC', scanJobId)
+            fetchAllResultPages(workspaceId, resultType, defaultSortMap[resultType], 'ASC', scanJobId)
               .then((rows) => {
                 nodeOutputRef.current[nodeId] = {
                   resultType,
                   ids: idsForResultType(rows, resultType),
                   hostnames: hostnamesForResultType(rows, resultType),
+                  tagsById: hasFiltersFor(resultType) ? Object.fromEntries(rows.map((r: any) => [r.id, computeTagsForRow(resultType, r)])) : undefined,
                 }
               })
               .catch(() => {
                 nodeOutputRef.current[nodeId] = { resultType, ids: [], hostnames: [] }
               })
+              .finally(() => {
+                // NOW mark node completed — scheduleGraph will find nodeOutputRef ready
+                updateNode(nodeId, { status: 'completed' })
+              })
+          } else {
+            nodeOutputRef.current[nodeId] = { resultType, ids: [], hostnames: [] }
+            updateNode(nodeId, { status: 'completed' })
           }
         }
         const remaining = steps.filter((s) => s.status === 'running' && s.id !== currentStep.id)
         setState(remaining.length > 0 ? 'running' : 'reviewing')
-        loadResults(primaryResultType(lastEvent.tool_name), undefined, undefined, scanJobId)
+        loadResults(primaryResultType(ev.tool_name), undefined, undefined, scanJobId)
         loadScanLogs(scanJobId)
       }
     }
 
-    if (lastEvent.type === 'scan.failed' && lastEvent.tool_name) {
-      const currentStep = (lastEvent.scan_job_id
-        ? steps.find((s) => s.status === 'running' && s.scanJobId === lastEvent.scan_job_id)
-        : undefined) || steps.find((s) => s.status === 'running' && s.toolName === lastEvent.tool_name)
+    if (ev.type === 'scan.failed' && ev.tool_name) {
+      const currentStep = (ev.scan_job_id
+        ? steps.find((s) => s.status === 'running' && s.scanJobId === ev.scan_job_id)
+        : undefined) || steps.find((s) => s.status === 'running' && s.toolName === ev.tool_name)
       if (currentStep) {
-        const scanJobId = lastEvent.scan_job_id || currentStep.scanJobId
+        const scanJobId = ev.scan_job_id || currentStep.scanJobId
+        const resultCount = ev.data?.result_count || 0
+        const resultType = primaryResultType(ev.tool_name)
         updateStep(currentStep.id, {
           status: 'failed',
-          resultCount: lastEvent.data?.result_count || 0,
+          resultCount,
           scanJobId,
         })
         const nodeId = stepNodeRef.current[currentStep.id]
         if (nodeId) {
           updateNode(nodeId, {
             status: 'failed',
-            resultCount: lastEvent.data?.result_count || 0,
+            resultCount,
             scanJobId,
+            resultType,
           })
-          nodeOutputRef.current[nodeId] = { resultType: primaryResultType(lastEvent.tool_name), ids: [], hostnames: [] }
-          const children = outgoingByNode(nodeId).map((e) => e.to)
-          for (const childId of children) {
-            const parentIds = incomingByNode(childId).map((e) => e.from)
-            const hasCompletedParent = parentIds.some((pid) => {
-              const parentNode = graph.nodes.find((n) => n.id === pid)
-              return parentNode?.status === 'completed'
-            })
-            if (!hasCompletedParent) {
-              updateNode(childId, { status: 'blocked' })
+
+          // If the tool produced partial results despite failing (e.g. static-analysis
+          // hit some 403s on JS fetches but still extracted endpoints from others),
+          // fetch and expose them so downstream chain nodes can still use the output.
+          const unblockChildren = () => {
+            const children = outgoingByNode(nodeId).map((e) => e.to)
+            for (const childId of children) {
+              const parentIds = incomingByNode(childId).map((e) => e.from)
+              const hasUsableParent = parentIds.some((pid) => {
+                const parentNode = graph.nodes.find((n) => n.id === pid)
+                if (!parentNode) return false
+                if (parentNode.status === 'completed') return true
+                // A failed parent with partial results is still "useful" for its children.
+                if (parentNode.status === 'failed' && (parentNode.resultCount || 0) > 0) return true
+                return false
+              })
+              if (!hasUsableParent) {
+                updateNode(childId, { status: 'blocked' })
+              }
             }
+          }
+
+          if (resultCount > 0 && workspaceId && scanJobId) {
+            fetchAllResultPages(workspaceId, resultType, defaultSortMap[resultType], 'ASC', scanJobId)
+              .then((rows) => {
+                nodeOutputRef.current[nodeId] = {
+                  resultType,
+                  ids: idsForResultType(rows, resultType),
+                  hostnames: hostnamesForResultType(rows, resultType),
+                  tagsById: hasFiltersFor(resultType) ? Object.fromEntries(rows.map((r: any) => [r.id, computeTagsForRow(resultType, r)])) : undefined,
+                }
+              })
+              .catch(() => {
+                nodeOutputRef.current[nodeId] = { resultType, ids: [], hostnames: [] }
+              })
+              .finally(unblockChildren)
+          } else {
+            nodeOutputRef.current[nodeId] = { resultType, ids: [], hostnames: [] }
+            unblockChildren()
           }
         }
         const remaining = steps.filter((s) => s.status === 'running' && s.id !== currentStep.id)
         setState(remaining.length > 0 ? 'running' : 'reviewing')
-        loadResults(primaryResultType(lastEvent.tool_name), undefined, undefined, scanJobId)
+        loadResults(primaryResultType(ev.tool_name), undefined, undefined, scanJobId)
         loadScanLogs(scanJobId)
       }
     }
+
+    } // end for (const ev of newEvents)
   }, [events, steps, currentStepIndex, loadResults, loadScanLogs, setSelectedDataType, updateStep, updateNode, outgoingByNode, incomingByNode, graph.nodes, workspaceId, setState])
 
   // Load results when clicking a timeline step — show all results of this type
@@ -967,13 +1099,54 @@ export function ReconConsolePage() {
       setConnectionHint('Connection blocked: source output is not compatible with target input.')
       return
     }
+    // If the parent is already completed, its outputs are sitting in
+    // nodeOutputRef. Ask the user whether to use them as-is or re-run the
+    // parent to refresh before the child launches.
+    const parent = graph.nodes.find((n) => n.id === from)
+    if (parent && parent.status === 'completed') {
+      const useExisting = window.confirm(
+        `"${parent.toolName}" already has results (${parent.resultCount || 0}).\n\n` +
+        `Click OK to reuse them for the new connection.\n` +
+        `Click Cancel to re-run "${parent.toolName}" and refresh before the child starts.`
+      )
+      if (!useExisting) {
+        // Reset parent → scheduleGraph will re-launch it, and any child pending
+        // will auto-run once the parent completes again.
+        updateNode(from, { status: 'pending', resultCount: 0, scanJobId: undefined })
+        delete nodeOutputRef.current[from]
+      }
+    }
     if (edgeClass === 'domain-fallback') {
       setConnectionHint('Connected with domain fallback: target runs on workspace domain if no compatible output is available.')
     } else {
       setConnectionHint('Connected: direct output/input compatibility confirmed.')
     }
     connectNodes(from, to)
-  }, [connectNodes, getEdgeClass])
+  }, [connectNodes, getEdgeClass, graph.nodes, updateNode])
+
+  // Re-run: reset the node (and its downstream subtree) back to pending so
+  // scheduleGraph picks it up again. Does NOT cascade parents — re-run a
+  // specific step without touching the rest of the chain.
+  const handleRerunNode = useCallback((nodeId: string) => {
+    const resetSubtree = new Set<string>([nodeId])
+    // BFS downstream so all dependent children also re-run (otherwise they'd
+    // stay "completed" with stale inputs).
+    const queue = [nodeId]
+    while (queue.length > 0) {
+      const id = queue.shift()!
+      for (const e of graph.edges) {
+        if (e.from === id && !resetSubtree.has(e.to)) {
+          resetSubtree.add(e.to)
+          queue.push(e.to)
+        }
+      }
+    }
+    for (const id of resetSubtree) {
+      updateNode(id, { status: 'pending', resultCount: 0, scanJobId: undefined })
+      delete nodeOutputRef.current[id]
+    }
+    setState('running')
+  }, [graph.edges, updateNode, setState])
 
   const handleAddToolAndLink = useCallback((fromNodeId: string, toToolName: string) => {
     const fromNode = graph.nodes.find((n) => n.id === fromNodeId)
@@ -1086,6 +1259,18 @@ export function ReconConsolePage() {
         onRemoveNode={removeNode}
         onConnectNodes={handleConnectGraphNodes}
         onDisconnectEdge={disconnectNodes}
+        onSetEdgeFilter={setEdgeFilter}
+        onRerunNode={handleRerunNode}
+        parentResultType={(nodeId) => {
+          // Prefer the actual runtime type (set when the parent finishes) —
+          // that reflects reality. If the parent hasn't run yet, fall back to
+          // the primary type declared by the tool registry so the filter badge
+          // shows up immediately when the edge is created.
+          const live = nodeOutputRef.current[nodeId]?.resultType
+          if (live) return live
+          const node = graph.nodes.find((n) => n.id === nodeId)
+          return node ? primaryResultType(node.toolName) : undefined
+        }}
         onStart={handleStartChain}
         onPause={handlePauseChain}
         onResume={handleResumeChain}

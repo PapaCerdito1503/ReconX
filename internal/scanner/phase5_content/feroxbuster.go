@@ -9,6 +9,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"reconx/internal/config"
 	"reconx/internal/engine"
@@ -31,10 +33,31 @@ func (f *FeroxbusterRunner) Check() error          { return tools.CheckBinary("f
 func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, sink engine.ResultSink) error {
 	tc := input.Config.GetToolConfig("feroxbuster")
 
+	// mode = "discovery" (default, legacy behavior) or "api-fuzz" (tune for probing
+	// behind a previously extracted endpoint: API wordlist, shallow seed climb,
+	// drop static-asset responses).
+	mode := getFeroxStringOption(tc, "mode", "discovery")
+	apiFuzz := mode == "api-fuzz"
+
+	// seed_depth_cap limits how many parent directories `extractSeedDirectories`
+	// derives per discovered URL. 0 = unbounded (legacy). Defaults to 1 under
+	// api-fuzz so /api/v1/users/123 seeds only /api/v1/users/, not /api/v1/ /api/ /.
+	defaultDepthCap := 0
+	if apiFuzz {
+		defaultDepthCap = 1
+	}
+	seedDepthCap := getFeroxIntOption(tc, "seed_depth_cap", defaultDepthCap)
+
 	// Build wordlist (same logic as ffuf)
 	var wordlists []string
 	tier := wordlist.TierStandard
-	wordlists = append(wordlists, f.Selector.WebWordlist(tier))
+	if apiFuzz {
+		// API-specific wordlists (api_endpoints, api_wild) instead of the generic
+		// web wordlist. Still honored by WordlistOverrides below.
+		wordlists = append(wordlists, f.Selector.ForSiteType("api", tier)...)
+	} else {
+		wordlists = append(wordlists, f.Selector.WebWordlist(tier))
+	}
 
 	if f.Selector != nil {
 		var techNames []string
@@ -99,6 +122,19 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 	collectExtensions := getFeroxBoolOption(tc, "collect_extensions", true)
 	collectBackups := getFeroxBoolOption(tc, "collect_backups", true)
 
+	// Per-target caps so a single slow target can't stall the whole tool run.
+	perTargetTimeLimit := getFeroxStringOption(tc, "per_target_time_limit", "10m")
+	requestTimeoutSeconds := getFeroxIntOption(tc, "request_timeout_seconds", 7)
+	idleThresholdSeconds := getFeroxIntOption(tc, "idle_threshold_seconds", 180)
+
+	perTargetDuration := 10 * time.Minute
+	if d, err := time.ParseDuration(perTargetTimeLimit); err == nil && d > 0 {
+		perTargetDuration = d
+	} else {
+		perTargetTimeLimit = "10m"
+	}
+	sink.LogLine(ctx, "stdout", fmt.Sprintf("feroxbuster per-target cap: %s (idle watchdog: %ds)", perTargetTimeLimit, idleThresholdSeconds))
+
 	// Build base targets
 	baseTargets := scanner.BuildHTTPTargets(input.Subdomains, input.Classifications, input.Workspace.Domain)
 	aliveCount := 0
@@ -113,7 +149,7 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 
 	// Seed with directories discovered by previous tools (ffuf, katana, etc.)
 	// Extract unique directory paths from DiscoveredURLs to use as extra scan roots.
-	seedDirs := extractSeedDirectories(baseTargets, input.DiscoveredURLs)
+	seedDirs := extractSeedDirectories(baseTargets, input.DiscoveredURLs, seedDepthCap)
 	if len(seedDirs) > 0 {
 		sink.LogLine(ctx, "stdout", fmt.Sprintf("Seeding with %d directories from previous scans", len(seedDirs)))
 	}
@@ -121,7 +157,7 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 	// Merge: base targets + seed directories
 	targets := append(baseTargets, seedDirs...)
 
-	sink.LogLine(ctx, "stdout", fmt.Sprintf("Recursive scan on %d targets with %d words, depth=%d", len(targets), len(mergedLines), depth))
+	sink.LogLine(ctx, "stdout", fmt.Sprintf("feroxbuster mode=%s, seed_depth_cap=%d, targets=%d, words=%d, depth=%d", mode, seedDepthCap, len(targets), len(mergedLines), depth))
 
 	totalFound := 0
 	for i, target := range targets {
@@ -140,6 +176,11 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 			"-d", fmt.Sprintf("%d", depth),
 			"-s", statusCodes,
 			"-q", // quiet: hide progress bars/banner, still write JSON to -o file
+			"--time-limit", perTargetTimeLimit,
+		}
+
+		if requestTimeoutSeconds > 0 {
+			args = append(args, "--timeout", fmt.Sprintf("%d", requestTimeoutSeconds))
 		}
 
 		if extractLinks {
@@ -186,9 +227,58 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 			args = append(args, sess.CLIHeaders()...)
 		}
 
-		result, err := tools.RunToolWithProxy(ctx, "feroxbuster", args, input.ProxyURL, func(stream, line string) {
+		// Per-target context bounds this iteration even if feroxbuster ignores --time-limit.
+		// Pad a bit so --time-limit usually trips first and feroxbuster can flush cleanly.
+		perTargetCtx, perTargetCancel := context.WithTimeout(ctx, perTargetDuration+30*time.Second)
+
+		var lastLineNano atomic.Int64
+		lastLineNano.Store(time.Now().UnixNano())
+
+		heartbeatDone := make(chan struct{})
+		go func(target string) {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-heartbeatDone:
+					return
+				case <-perTargetCtx.Done():
+					return
+				case <-ticker.C:
+					sink.LogLine(ctx, "stdout", fmt.Sprintf("feroxbuster still running on %s ...", target))
+				}
+			}
+		}(target)
+
+		watchdogDone := make(chan struct{})
+		go func(target string) {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchdogDone:
+					return
+				case <-perTargetCtx.Done():
+					return
+				case <-ticker.C:
+					idleSec := time.Since(time.Unix(0, lastLineNano.Load())).Seconds()
+					if idleSec > float64(idleThresholdSeconds) {
+						sink.LogLine(ctx, "stderr", fmt.Sprintf("feroxbuster idle >%ds on %s — killing target", idleThresholdSeconds, target))
+						perTargetCancel()
+						return
+					}
+				}
+			}
+		}(target)
+
+		result, err := tools.RunToolWithProxy(perTargetCtx, "feroxbuster", args, input.ProxyURL, func(stream, line string) {
+			lastLineNano.Store(time.Now().UnixNano())
 			sink.LogLine(ctx, stream, line)
 		})
+		close(heartbeatDone)
+		close(watchdogDone)
+		perTargetCancel()
+
 		persistCtx := ctx
 		if persistCtx.Err() != nil {
 			persistCtx = context.Background()
@@ -197,7 +287,7 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 		if err != nil {
 			sink.LogLine(ctx, "stderr", fmt.Sprintf("feroxbuster error on %s: %v", target, err))
 			// Attempt to recover partial findings if output file exists.
-			found := parseFeroxOutput(persistCtx, outputFile, target, sink)
+			found := parseFeroxOutput(persistCtx, outputFile, target, sink, apiFuzz)
 			totalFound += found
 			if found == 0 {
 				sink.LogLine(persistCtx, "stderr", fmt.Sprintf("feroxbuster target produced no matches before error: %s", target))
@@ -213,7 +303,7 @@ func (f *FeroxbusterRunner) Run(ctx context.Context, input *engine.PhaseInput, s
 		}
 
 		// Parse results even for non-zero exits to preserve partial findings.
-		found := parseFeroxOutput(persistCtx, outputFile, target, sink)
+		found := parseFeroxOutput(persistCtx, outputFile, target, sink, apiFuzz)
 		totalFound += found
 		if found == 0 {
 			sink.LogLine(ctx, "stderr", fmt.Sprintf("feroxbuster target had 0 matches: %s (host may be unreachable, heavily filtered, or no matching paths)", target))
@@ -243,7 +333,7 @@ type feroxResult struct {
 	Headers       map[string]string `json:"headers"`
 }
 
-func parseFeroxOutput(ctx context.Context, outputFile, baseURL string, sink engine.ResultSink) int {
+func parseFeroxOutput(ctx context.Context, outputFile, baseURL string, sink engine.ResultSink, apiFuzzMode bool) int {
 	data, err := os.ReadFile(outputFile)
 	if err != nil {
 		return 0
@@ -279,6 +369,18 @@ func parseFeroxOutput(ctx context.Context, outputFile, baseURL string, sink engi
 			ct = &r.ContentType
 		} else if h, ok := r.Headers["content-type"]; ok && h != "" {
 			ct = &h
+		}
+
+		// api-fuzz mode: drop responses that clearly aren't API endpoints
+		// (static assets, HTML pages) even if they returned 2xx.
+		if apiFuzzMode {
+			ctStr := ""
+			if ct != nil {
+				ctStr = *ct
+			}
+			if isNonAPIResponse(ctStr, r.URL) {
+				continue
+			}
 		}
 
 		// Track redirect location if present
@@ -335,7 +437,12 @@ func getFeroxIntOption(tc config.ToolConfig, key string, fallback int) int {
 // For example, if ffuf found https://example.com/admin/login (200), we extract
 // https://example.com/admin/ as a directory to recursively scan.
 // Only returns directories not already covered by baseTargets.
-func extractSeedDirectories(baseTargets []string, discoveredURLs []models.DiscoveredURL) []string {
+//
+// maxClimb bounds how many parent levels are walked per URL. 0 = unbounded
+// (climb all the way to /). Useful when the caller wants to seed only the
+// immediate directory of each endpoint (e.g. api-fuzz mode: maxClimb=1 keeps
+// /api/v1/users/ but skips /api/v1/, /api/, /).
+func extractSeedDirectories(baseTargets []string, discoveredURLs []models.DiscoveredURL, maxClimb int) []string {
 	baseSet := make(map[string]bool)
 	for _, t := range baseTargets {
 		baseSet[strings.TrimRight(t, "/")] = true
@@ -355,10 +462,14 @@ func extractSeedDirectories(baseTargets []string, discoveredURLs []models.Discov
 			continue
 		}
 
-		// Walk up the path to extract parent directories
+		// Walk up the path to extract parent directories.
 		// e.g. /admin/api/v2/users → /admin/api/v2/, /admin/api/, /admin/
 		dir := path.Dir(parsed.Path)
+		climbed := 0
 		for dir != "" && dir != "/" && dir != "." {
+			if maxClimb > 0 && climbed >= maxClimb {
+				break
+			}
 			dirURL := fmt.Sprintf("%s://%s%s/", parsed.Scheme, parsed.Host, dir)
 			norm := strings.TrimRight(dirURL, "/")
 
@@ -368,6 +479,7 @@ func extractSeedDirectories(baseTargets []string, discoveredURLs []models.Discov
 				dirs = append(dirs, dirURL)
 			}
 			dir = path.Dir(dir)
+			climbed++
 		}
 	}
 
@@ -377,4 +489,42 @@ func extractSeedDirectories(baseTargets []string, discoveredURLs []models.Discov
 	}
 
 	return dirs
+}
+
+// isNonAPIResponse reports true when a feroxbuster response looks like a
+// static asset or HTML page rather than an API endpoint. Used to suppress
+// wordlist matches that land on `.html/.css/.js` files when fuzzing under
+// a known API directory.
+func isNonAPIResponse(contentType, urlStr string) bool {
+	ct := strings.ToLower(contentType)
+	// Strip content-type parameters: "text/html; charset=utf-8" → "text/html"
+	if i := strings.Index(ct, ";"); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	switch {
+	case ct == "text/html", ct == "text/css",
+		strings.HasPrefix(ct, "image/"),
+		strings.HasPrefix(ct, "font/"),
+		strings.HasPrefix(ct, "video/"),
+		strings.HasPrefix(ct, "audio/"):
+		return true
+	}
+
+	// Fall back to URL extension heuristic for responses missing a content-type.
+	u := strings.ToLower(urlStr)
+	if q := strings.IndexAny(u, "?#"); q >= 0 {
+		u = u[:q]
+	}
+	ext := ""
+	if i := strings.LastIndex(u, "."); i >= 0 && i > strings.LastIndex(u, "/") {
+		ext = u[i:]
+	}
+	switch ext {
+	case ".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".scss",
+		".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+		".woff", ".woff2", ".ttf", ".eot", ".otf",
+		".mp3", ".mp4", ".webm", ".map", ".wasm", ".pdf":
+		return true
+	}
+	return false
 }

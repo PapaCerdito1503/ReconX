@@ -335,6 +335,7 @@ func (e *Engine) runSingleTool(ctx context.Context, workspaceID string, phaseID 
 func (e *Engine) buildInput(ctx context.Context, workspaceID string, phaseID PhaseID) (*PhaseInput, error) {
 	input := &PhaseInput{
 		Config: e.config,
+		DB:     e.db,
 	}
 
 	// Load workspace

@@ -36,30 +36,80 @@ func (j *JSluiceRunner) Run(ctx context.Context, input *engine.PhaseInput, sink 
 		}
 	}
 
-	sink.LogLine(ctx, "stdout", fmt.Sprintf("Analyzing JS on %d targets (site_type=%s)", len(baseTargets), siteType))
+	// Separate discovered URLs into JS files and non-JS targets.
+	// This lets jsluice work on URLs passed from parent chain nodes (katana, ffuf, etc.).
+	var extraJSFiles []string
+	var extraHTMLTargets []string
+	seenURL := make(map[string]bool, len(baseTargets))
+	for _, t := range baseTargets {
+		seenURL[t] = true
+	}
+	for _, u := range input.DiscoveredURLs {
+		if u.URL == "" || seenURL[u.URL] {
+			continue
+		}
+		seenURL[u.URL] = true
+		if strings.HasSuffix(u.URL, ".js") || strings.Contains(u.URL, ".js?") ||
+			(u.ContentType != nil && strings.Contains(*u.ContentType, "javascript")) {
+			extraJSFiles = append(extraJSFiles, u.URL)
+		} else {
+			extraHTMLTargets = append(extraHTMLTargets, u.URL)
+		}
+	}
+
+	allBaseTargets := append(baseTargets, extraHTMLTargets...)
+	sink.LogLine(ctx, "stdout", fmt.Sprintf("Analyzing JS on %d targets + %d extra URLs + %d JS files from chain (site_type=%s)",
+		len(baseTargets), len(extraHTMLTargets), len(extraJSFiles), siteType))
 
 	urlCount := 0
 	secretCount := 0
 
-	// Step 1: Run jsluice on base targets
-	for _, target := range baseTargets {
+	// Step 1: Run jsluice on base targets + extra discovered HTML targets
+	for _, target := range allBaseTargets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		u, s := j.analyzeTarget(ctx, target, sink)
+		u, s := j.analyzeTarget(ctx, target, sink, input.ProxyURL)
 		urlCount += u
 		secretCount += s
 	}
 
-	// Step 2: Discover and analyze JS files (all site types, not just SPA)
-	jsFiles := j.discoverJSFiles(ctx, baseTargets, input.Config, input.AuthSessions)
+	// Step 1b: Analyze JS files passed directly from parent chain nodes
+	if len(extraJSFiles) > 0 {
+		sink.LogLine(ctx, "stdout", fmt.Sprintf("Analyzing %d JS files from chain (katana/ffuf/feroxbuster)", len(extraJSFiles)))
+		for _, jsURL := range extraJSFiles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			u, s := j.analyzeTarget(ctx, jsURL, sink, input.ProxyURL)
+			urlCount += u
+			secretCount += s
+		}
+	}
+
+	// Step 2: Discover and analyze JS files from HTML pages (all site types)
+	jsFiles := j.discoverJSFiles(ctx, allBaseTargets, input.Config, input.AuthSessions)
+	// Remove duplicates against chain-provided JS
+	if len(extraJSFiles) > 0 {
+		chainJS := make(map[string]bool, len(extraJSFiles))
+		for _, u := range extraJSFiles {
+			chainJS[u] = true
+		}
+		filtered := jsFiles[:0]
+		for _, u := range jsFiles {
+			if !chainJS[u] {
+				filtered = append(filtered, u)
+			}
+		}
+		jsFiles = filtered
+	}
 	if len(jsFiles) > 0 {
-		sink.LogLine(ctx, "stdout", fmt.Sprintf("Discovered %d JS files to analyze", len(jsFiles)))
+		sink.LogLine(ctx, "stdout", fmt.Sprintf("Discovered %d JS files from HTML to analyze", len(jsFiles)))
 		for _, jsURL := range jsFiles {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			u, s := j.analyzeTarget(ctx, jsURL, sink)
+			u, s := j.analyzeTarget(ctx, jsURL, sink, input.ProxyURL)
 			urlCount += u
 			secretCount += s
 		}
@@ -67,7 +117,7 @@ func (j *JSluiceRunner) Run(ctx context.Context, input *engine.PhaseInput, sink 
 
 	// Step 3: Extract endpoints from HTML (especially useful for Classic/SSR)
 	if siteType != models.SiteTypeAPI {
-		htmlEndpoints := j.extractHTMLEndpoints(ctx, baseTargets, input.Config, input.AuthSessions)
+		htmlEndpoints := j.extractHTMLEndpoints(ctx, allBaseTargets, input.Config, input.AuthSessions)
 		for _, ep := range htmlEndpoints {
 			sink.AddDiscoveredURL(ctx, &models.DiscoveredURL{
 				URL:    ep,
@@ -85,12 +135,12 @@ func (j *JSluiceRunner) Run(ctx context.Context, input *engine.PhaseInput, sink 
 }
 
 // analyzeTarget runs jsluice urls + secrets on a single target. Returns (urlCount, secretCount).
-func (j *JSluiceRunner) analyzeTarget(ctx context.Context, target string, sink engine.ResultSink) (int, int) {
+func (j *JSluiceRunner) analyzeTarget(ctx context.Context, target string, sink engine.ResultSink, proxyURL string) (int, int) {
 	urlCount := 0
 	secretCount := 0
 
 	// jsluice urls mode
-	result, err := tools.RunToolWithProxy(ctx, "jsluice", []string{"urls", "-R", target}, "", func(stream, line string) {
+	result, err := tools.RunToolWithProxy(ctx, "jsluice", []string{"urls", "-R", target}, proxyURL, func(stream, line string) {
 		sink.LogLine(ctx, stream, line)
 		if stream == "stdout" {
 			var entry struct {
@@ -111,7 +161,7 @@ func (j *JSluiceRunner) analyzeTarget(ctx context.Context, target string, sink e
 	}
 
 	// jsluice secrets mode
-	result, err = tools.RunToolWithProxy(ctx, "jsluice", []string{"secrets", "-R", target}, "", func(stream, line string) {
+	result, err = tools.RunToolWithProxy(ctx, "jsluice", []string{"secrets", "-R", target}, proxyURL, func(stream, line string) {
 		sink.LogLine(ctx, stream, line)
 		if stream == "stdout" {
 			var entry struct {

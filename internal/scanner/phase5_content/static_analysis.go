@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"reconx/internal/engine"
 	"reconx/internal/httpkit"
@@ -19,20 +21,31 @@ import (
 
 // StaticAnalysisRunner performs deep static analysis of HTML and JS to discover
 // endpoints without dynamic crawling. Pure Go implementation, no external binaries.
-type StaticAnalysisRunner struct {
-	authSessions []*httpkit.AuthSession // set per-Run for authenticated fetching
-}
+//
+// The runner is registered once as a singleton on the engine; every Run() call
+// reuses the same instance. Do NOT add mutable fields to this struct — concurrent
+// Run() invocations would race. Per-scan state must be local to Run() or threaded
+// through as parameters to helper methods.
+type StaticAnalysisRunner struct{}
 
 func (s *StaticAnalysisRunner) Name() string         { return "static-analysis" }
 func (s *StaticAnalysisRunner) Phase() engine.PhaseID { return engine.PhaseContent }
 func (s *StaticAnalysisRunner) Check() error          { return nil }
 
+// Caps intentionally set very high — the user explicitly asked static-analysis
+// to "process everything" on big SPAs. Memory ceilings and timeouts still
+// protect us from pathological inputs; these numbers are a practical ceiling
+// and can be lowered per-scan via tc.Options for speed runs.
 const (
-	maxJSFiles       = 50
-	maxJSBodyLen     = 2 * 1024 * 1024 // 2MB
-	maxHTMLLen       = 1 * 1024 * 1024 // 1MB
-	maxSourceMapLen  = 5 * 1024 * 1024 // 5MB — source maps are larger than JS
-	maxStringLiteral = 200             // cap string literal results per file
+	maxJSFiles       = 2000              // per page
+	maxJSBodyLen     = 32 * 1024 * 1024  // 32MB per JS
+	maxHTMLLen       = 16 * 1024 * 1024  // 16MB per HTML
+	maxSourceMapLen  = 128 * 1024 * 1024 // 128MB per source map
+	maxStringLiteral = 5000              // string literals extracted per file
+
+	defaultCrawlDepth    = 10
+	defaultMaxCrawlURLs  = 10000
+	defaultMaxCrawlJS    = 10000
 )
 
 type endpointMatch struct {
@@ -43,17 +56,47 @@ type endpointMatch struct {
 }
 
 func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput, sink engine.ResultSink) error {
+	tc := input.Config.GetToolConfig("static-analysis")
 	targets := scanner.BuildHTTPTargets(input.Subdomains, input.Classifications, input.Workspace.Domain)
 	client := httpkit.NewClient(input.Config)
-	s.authSessions = input.AuthSessions
+	authSessions := input.AuthSessions
 
-	seen := make(map[string]bool)
-	analyzedJS := make(map[string]bool) // JS files already fetched and analyzed
+	maxDepth := getFeroxIntOption(tc, "crawl_depth", defaultCrawlDepth)
+	maxCrawlURLs := getFeroxIntOption(tc, "max_crawl_urls", defaultMaxCrawlURLs)
+	maxCrawlJS := getFeroxIntOption(tc, "max_crawl_js", defaultMaxCrawlJS)
+
+	// External service discovery:
+	//   Option A (default): only capture external URLs matching the interestingExternalProviders whitelist.
+	//   Option B (capture_all_external=true): also capture any external URL not in the noise list.
+	captureAllExternal := getFFUFBoolOption(tc, "capture_all_external", false)
+
+	seen := make(map[string]bool)       // emitted URLs (dedup)
+	analyzedJS := make(map[string]bool)  // JS files already fetched and analyzed
+	crawledHTML := make(map[string]bool) // HTML pages already crawled
 	totalEndpoints := 0
 	totalParams := 0
 	totalJS := 0
+	totalCrawled := 0
+	jsFetchFailed := 0
+	jsSecretsFound := 0
+	schemasFound := 0
+	externalByProvider := map[string]int{}
+	internalByCategory := map[string]int{"page": 0, "asset": 0, "endpoint": 0}
+
+	// Allowed hosts for crawl scope (only crawl same-origin)
+	allowedHosts := make(map[string]bool)
+	for _, t := range targets {
+		if parsed, err := url.Parse(t); err == nil {
+			allowedHosts[parsed.Hostname()] = true
+			// Also allow base domain
+			allowedHosts[extractBaseDomain(parsed.Hostname())] = true
+		}
+	}
 
 	// Collect all JS URLs from the DB (discovered by katana, ffuf, html_extract, etc.)
+	// Sort at the end — the DB returns rows in insertion order which varies across
+	// runs, and Go map iteration is deliberately random, so without sorting the
+	// scan isn't idempotent (different runs cap at maxCrawlJS on different subsets).
 	dbJSSet := make(map[string]bool)
 	var dbJSURLs []string
 	for _, u := range input.DiscoveredURLs {
@@ -62,13 +105,16 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 			dbJSURLs = append(dbJSURLs, u.URL)
 		}
 	}
-	// Also from historical URLs (waybackurls, gau) — old JS may still be accessible
 	for _, u := range input.HistoricalURLs {
 		if isJSURL(u.URL) && !dbJSSet[u.URL] {
 			dbJSSet[u.URL] = true
 			dbJSURLs = append(dbJSURLs, u.URL)
 		}
 	}
+	sort.Strings(dbJSURLs)
+
+	// Also sort targets for deterministic crawl order.
+	sort.Strings(targets)
 
 	if len(dbJSURLs) > 0 {
 		sink.LogLine(ctx, "stdout", fmt.Sprintf("Found %d JS files from previous scans to analyze", len(dbJSURLs)))
@@ -90,9 +136,14 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 		if analyzedJS[jsURL] {
 			return nil
 		}
+		if len(analyzedJS) >= maxCrawlJS {
+			return nil
+		}
 		analyzedJS[jsURL] = true
-		jsBody, err := s.fetchBody(ctx, client, jsURL, maxJSBodyLen)
+		jsBody, err := s.fetchBody(ctx, client, jsURL, maxJSBodyLen, authSessions)
 		if err != nil {
+			jsFetchFailed++
+			sink.LogLine(ctx, "stderr", fmt.Sprintf("JS fetch failed: %s (%v)", jsURL, err))
 			return nil
 		}
 		totalJS++
@@ -102,39 +153,32 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 		sourceMapRef := extractSourceMapURL(jsBody)
 		if sourceMapRef != "" {
 			mapURL := resolveSourceMapURL(sourceMapRef, jsURL)
-			corpus, sourceFiles, err := s.fetchAndParseSourceMap(ctx, client, mapURL)
+			corpus, sourceFiles, err := s.fetchAndParseSourceMap(ctx, client, mapURL, authSessions)
 			if err == nil && corpus != "" {
 				sink.LogLine(ctx, "stdout", fmt.Sprintf("Reconstructed %d source files from %s", len(sourceFiles), filepath.Base(mapURL)))
-				// Run ALL extractors on reconstructed (un-minified) source
 				matches = append(matches, allExtractors(corpus)...)
-				// Extract routes from source file paths (pages/api/users.ts → /api/users)
 				matches = append(matches, routesFromSourcePaths(sourceFiles)...)
-				// Extract secrets from reconstructed source
-				extractSecretsFromJS(ctx, sink, corpus, jsURL)
+				jsSecretsFound += extractSecretsFromJS(ctx, sink, corpus, jsURL)
 			}
 		}
 
-		// Run extractors on the raw (minified) JS too
 		matches = append(matches, allExtractors(jsBody)...)
 		matches = append(matches, extractSourceMapPaths(jsBody)...)
-
-		// String literal extraction — catches paths buried in minified code
 		matches = append(matches, extractStringLiterals(jsBody)...)
-
-		// Extract secrets from raw JS
-		extractSecretsFromJS(ctx, sink, jsBody, jsURL)
+		jsSecretsFound += extractSecretsFromJS(ctx, sink, jsBody, jsURL)
+		schemasFound += emitEndpointSchemas(ctx, sink, jsBody, jsURL)
 
 		return matches
 	}
 
-	// Helper to resolve, dedup, and emit matches
-	emitMatches := func(matches []endpointMatch, baseURL *url.URL) {
+	// Resolve, dedup, emit matches — returns newly discovered URLs for crawling
+	emitMatches := func(matches []endpointMatch, baseURL *url.URL) []string {
+		var newURLs []string
 		for _, m := range matches {
 			rawMatch := strings.TrimSpace(m.url)
 			if isTemplateOrPlaceholderString(rawMatch) {
 				continue
 			}
-			// Low-confidence literals like "/a/b" from minified bundles are usually noise.
 			if m.source == "string_literal" && m.confidence <= 50 && isLowSignalPath(rawMatch) {
 				continue
 			}
@@ -146,9 +190,34 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 			if isTemplateOrPlaceholderString(resolved) {
 				continue
 			}
+
+			// Decide source tag based on origin and URL shape:
+			//   internal → "static-analysis:<page|asset|endpoint>" (category drives what's
+			//              crawlable and lets downstream tools filter what to iterate on)
+			//   external+whitelisted → "ext:<provider>" (option A)
+			//   external+capture_all_external → "ext:unknown" (option B fallback)
+			//   otherwise → skip
+			var source string
+			crawlable := true
 			if isExternalDomain(resolved, baseURL.Host) {
-				continue
+				if provider, ok := classifyExternalProvider(resolved); ok {
+					source = "ext:" + provider
+					crawlable = false
+				} else if captureAllExternal && !isKnownNoiseDomain(resolved) {
+					source = "ext:unknown"
+					crawlable = false
+				} else {
+					continue
+				}
+			} else {
+				category := classifyURLKind(resolved, m.source)
+				source = "static-analysis:" + category
+				// Only pages feed the recursive crawler; assets are fetched by analyzeJS/
+				// extractScriptSrcs flows; endpoints are API surfaces we don't want to hit
+				// repeatedly during a static scan.
+				crawlable = category == "page"
 			}
+
 			if seen[resolved] {
 				continue
 			}
@@ -156,9 +225,18 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 
 			sink.AddDiscoveredURL(ctx, &models.DiscoveredURL{
 				URL:    resolved,
-				Source: "static-analysis",
+				Source: source,
 			})
 			totalEndpoints++
+			if strings.HasPrefix(source, "ext:") {
+				externalByProvider[source]++
+			} else if strings.HasPrefix(source, "static-analysis:") {
+				cat := strings.TrimPrefix(source, "static-analysis:")
+				internalByCategory[cat]++
+			}
+			if crawlable {
+				newURLs = append(newURLs, resolved)
+			}
 
 			if parsedURL, err := url.Parse(resolved); err == nil {
 				for paramName := range parsedURL.Query() {
@@ -166,46 +244,66 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 						URL:       resolved,
 						Name:      paramName,
 						ParamType: "query",
-						Source:    "static-analysis",
+						Source:    source,
 					})
 					totalParams++
 				}
 			}
 		}
+		return newURLs
 	}
 
-	// Phase 1: Analyze each target's HTML + inline scripts + linked JS
-	for _, target := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
+	// analyzePage fetches an HTML page, extracts JS and inline endpoints.
+	// Returns all endpoint matches found and any JS URLs discovered.
+	analyzePage := func(pageURL string, baseURL *url.URL) ([]endpointMatch, []string) {
+		if crawledHTML[pageURL] {
+			return nil, nil
 		}
+		crawledHTML[pageURL] = true
+		totalCrawled++
 
-		baseURL, err := url.Parse(target)
+		htmlBody, err := s.fetchBody(ctx, client, pageURL, maxHTMLLen, authSessions)
 		if err != nil {
-			continue
+			return nil, nil
 		}
 
-		htmlBody, err := s.fetchBody(ctx, client, target, maxHTMLLen)
-		if err != nil {
-			sink.LogLine(ctx, "stderr", fmt.Sprintf("static-analysis: failed to fetch %s: %v", target, err))
-			continue
+		// Check if response is actually HTML (not JSON/binary)
+		if !looksLikeHTML(htmlBody) {
+			return nil, nil
 		}
 
-		// Extract JS file URLs from HTML
 		jsURLs := s.extractScriptSrcs(htmlBody, baseURL)
+		// Sort BEFORE capping — otherwise which jsURLs get dropped depends on
+		// regex match order which varies across runs.
+		sort.Strings(jsURLs)
 		if len(jsURLs) > maxJSFiles {
 			jsURLs = jsURLs[:maxJSFiles]
 		}
 
-		// Collect matches from HTML
+		// Persist JS URLs as DiscoveredURL so jsluice (and other concurrent/future tools)
+		// can pick them up. Previously these were fetched-and-analyzed but never recorded,
+		// so every tool re-crawled HTML independently to find them.
+		jsContentType := "application/javascript"
+		for _, jsURL := range jsURLs {
+			if !seen[jsURL] {
+				seen[jsURL] = true
+				sink.AddDiscoveredURL(ctx, &models.DiscoveredURL{
+					URL:         jsURL,
+					ContentType: &jsContentType,
+					Source:      "static-analysis:asset",
+				})
+				totalEndpoints++
+				internalByCategory["asset"]++
+			}
+		}
+
 		var allMatches []endpointMatch
 		allMatches = append(allMatches, extractFormActions(htmlBody)...)
 		allMatches = append(allMatches, extractDataAttributes(htmlBody)...)
 
-		// Fetch and analyze each JS from HTML
 		for _, jsURL := range jsURLs {
 			if err := ctx.Err(); err != nil {
-				return err
+				return allMatches, jsURLs
 			}
 			allMatches = append(allMatches, analyzeJS(jsURL)...)
 		}
@@ -217,15 +315,13 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 		allMatches = append(allMatches, extractGraphQLOps(htmlBody)...)
 		allMatches = append(allMatches, extractStringLiterals(htmlBody)...)
 
-		// Next.js: extract __NEXT_DATA__ and fetch build manifests
+		// Next.js
 		nextData := extractNextData(htmlBody)
 		if nextData != nil {
 			sink.LogLine(ctx, "stdout", fmt.Sprintf("Found __NEXT_DATA__ (buildId=%s, page=%s)", nextData.BuildID, nextData.Page))
 			allMatches = append(allMatches, nextData.toEndpoints()...)
-
-			// Fetch _buildManifest.js — contains ALL pages in the app
 			if nextData.BuildID != "" {
-				manifestRoutes := s.fetchBuildManifest(ctx, client, baseURL, nextData.BuildID)
+				manifestRoutes := s.fetchBuildManifest(ctx, client, baseURL, nextData.BuildID, authSessions)
 				if len(manifestRoutes) > 0 {
 					sink.LogLine(ctx, "stdout", fmt.Sprintf("Extracted %d routes from _buildManifest.js", len(manifestRoutes)))
 					allMatches = append(allMatches, manifestRoutes...)
@@ -233,19 +329,37 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 			}
 		}
 
-		// Extract secrets from HTML (inline scripts, comments, data attributes)
-		extractSecretsFromJS(ctx, sink, htmlBody, target)
+		jsSecretsFound += extractSecretsFromJS(ctx, sink, htmlBody, pageURL)
+		schemasFound += emitEndpointSchemas(ctx, sink, htmlBody, pageURL)
 
-		emitMatches(allMatches, baseURL)
+		return allMatches, jsURLs
 	}
 
-	// Phase 2: Analyze JS files from DB that we didn't already cover from HTML
-	// These are JS discovered by katana, ffuf, waybackurls, gau, etc.
+	// ──────────────────────────────────────────────────
+	// Phase 1: Seed — analyze initial targets
+	// ──────────────────────────────────────────────────
+	var frontier []string // URLs to crawl in the next depth iteration
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		baseURL, err := url.Parse(target)
+		if err != nil {
+			continue
+		}
+
+		matches, _ := analyzePage(target, baseURL)
+		newURLs := emitMatches(matches, baseURL)
+		frontier = append(frontier, newURLs...)
+	}
+
+	// ──────────────────────────────────────────────────
+	// Phase 2: Analyze JS files from DB
+	// ──────────────────────────────────────────────────
 	extraJS := 0
 	for _, jsURL := range dbJSURLs {
 		if analyzedJS[jsURL] {
-			// Already analyzed from HTML script tags — but we added it to analyzedJS above
-			// so this only skips if it was found in extractScriptSrcs
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -260,20 +374,169 @@ func (s *StaticAnalysisRunner) Run(ctx context.Context, input *engine.PhaseInput
 		matches := analyzeJS(jsURL)
 		if len(matches) > 0 {
 			baseURL := &url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
-			emitMatches(matches, baseURL)
+			newURLs := emitMatches(matches, baseURL)
+			frontier = append(frontier, newURLs...)
 			extraJS++
 		}
 	}
 
-	// Phase 3: Also analyze DB JS that were in analyzedJS (from HTML) — they were skipped
-	// because we already fetched them in Phase 1. Instead, process the DB JS that
-	// were NOT in the HTML. We need to re-check: analyzedJS was set for HTML JS *before*
-	// the DB loop, so DB JS that match HTML JS correctly skip. Only truly new DB JS run.
-	// This is already handled above — the continue triggers on analyzedJS entries set by extractScriptSrcs.
+	// ──────────────────────────────────────────────────
+	// Phase 2.5: Pick up JS discovered by concurrent tools (katana, jsluice, ffuf)
+	// ──────────────────────────────────────────────────
+	if input.DB != nil && input.Workspace != nil {
+		liveRows, err := input.DB.QueryContext(ctx,
+			`SELECT url FROM discovered_urls
+			 WHERE workspace_id = ? AND (content_type LIKE '%javascript%' OR url LIKE '%.js' OR url LIKE '%.js?%')
+			 ORDER BY created_at DESC`,
+			input.Workspace.ID)
+		if err == nil {
+			defer liveRows.Close()
+			liveJS := 0
+			for liveRows.Next() {
+				var rawURL string
+				if err := liveRows.Scan(&rawURL); err != nil {
+					continue
+				}
+				if !analyzedJS[rawURL] && !dbJSSet[rawURL] && isJSURL(rawURL) {
+					// Scope check
+					if parsed, err := url.Parse(rawURL); err == nil {
+						host := parsed.Hostname()
+						if allowedHosts[host] || allowedHosts[extractBaseDomain(host)] {
+							frontier = append(frontier, rawURL)
+							liveJS++
+						}
+					}
+				}
+			}
+			if liveJS > 0 {
+				sink.LogLine(ctx, "stdout", fmt.Sprintf("Picked up %d new JS files from concurrent tools (katana/jsluice/ffuf)", liveJS))
+			}
+		}
+	}
+
+	// ──────────────────────────────────────────────────
+	// Phase 3: Recursive crawl — follow discovered URLs
+	// ──────────────────────────────────────────────────
+	for depth := 1; depth <= maxDepth; depth++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(frontier) == 0 {
+			break
+		}
+		// Sort the frontier so the maxCrawlURLs cap at the end of this loop
+		// selects a deterministic subset across runs.
+		sort.Strings(frontier)
+
+		// Classify frontier URLs into pages to crawl and JS to analyze
+		var pagesToCrawl []string
+		var jsToAnalyze []string
+		for _, u := range frontier {
+			parsed, err := url.Parse(u)
+			if err != nil {
+				continue
+			}
+			// Scope check: only crawl allowed hosts
+			host := parsed.Hostname()
+			if !allowedHosts[host] && !allowedHosts[extractBaseDomain(host)] {
+				continue
+			}
+			if isJSURL(u) {
+				if !analyzedJS[u] {
+					jsToAnalyze = append(jsToAnalyze, u)
+				}
+			} else if isCrawlableURL(u) && !crawledHTML[u] {
+				pagesToCrawl = append(pagesToCrawl, u)
+			}
+		}
+
+		// Cap per depth iteration
+		if len(pagesToCrawl) > maxCrawlURLs {
+			pagesToCrawl = pagesToCrawl[:maxCrawlURLs]
+		}
+		if len(jsToAnalyze) > maxCrawlJS-len(analyzedJS) {
+			remaining := maxCrawlJS - len(analyzedJS)
+			if remaining < 0 {
+				remaining = 0
+			}
+			jsToAnalyze = jsToAnalyze[:remaining]
+		}
+
+		if len(pagesToCrawl) == 0 && len(jsToAnalyze) == 0 {
+			break
+		}
+
+		sink.LogLine(ctx, "stdout", fmt.Sprintf(
+			"Recursive crawl depth %d/%d: %d pages + %d JS to analyze",
+			depth, maxDepth, len(pagesToCrawl), len(jsToAnalyze)))
+
+		frontier = nil // reset for next depth
+
+		// Analyze new JS files
+		for _, jsURL := range jsToAnalyze {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			parsed, err := url.Parse(jsURL)
+			if err != nil {
+				continue
+			}
+			matches := analyzeJS(jsURL)
+			if len(matches) > 0 {
+				baseURL := &url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
+				newURLs := emitMatches(matches, baseURL)
+				frontier = append(frontier, newURLs...)
+			}
+		}
+
+		// Crawl new pages
+		for _, pageURL := range pagesToCrawl {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			parsed, err := url.Parse(pageURL)
+			if err != nil {
+				continue
+			}
+			baseURL := &url.URL{Scheme: parsed.Scheme, Host: parsed.Host}
+
+			matches, _ := analyzePage(pageURL, baseURL)
+			newURLs := emitMatches(matches, baseURL)
+			frontier = append(frontier, newURLs...)
+		}
+
+		if len(frontier) == 0 {
+			sink.LogLine(ctx, "stdout", fmt.Sprintf("Recursive crawl depth %d: no new URLs discovered, stopping", depth))
+			break
+		}
+		sink.LogLine(ctx, "stdout", fmt.Sprintf("Recursive crawl depth %d: discovered %d new URLs", depth, len(frontier)))
+	}
 
 	sink.LogLine(ctx, "stdout", fmt.Sprintf(
-		"static-analysis done: %d endpoints, %d params from %d JS files (%d from HTML, %d from DB) across %d targets",
-		totalEndpoints, totalParams, totalJS, totalJS-extraJS, extraJS, len(targets)))
+		"static-analysis done: %d URLs (pages=%d, assets=%d, endpoints=%d), %d params, %d secrets, %d schemas from %d JS files (%d fetch failures), %d pages crawled across %d targets (max depth %d)",
+		totalEndpoints,
+		internalByCategory["page"], internalByCategory["asset"], internalByCategory["endpoint"],
+		totalParams, jsSecretsFound, schemasFound, totalJS, jsFetchFailed, totalCrawled, len(targets), maxDepth))
+	if jsFetchFailed > 0 && jsSecretsFound == 0 {
+		sink.LogLine(ctx, "stderr", fmt.Sprintf(
+			"NOTE: %d JS fetches failed (often stale webpack hashes from prior scans). Consider running katana or ffuf first to refresh the JS file list, then re-run static-analysis.",
+			jsFetchFailed))
+	}
+
+	if len(externalByProvider) > 0 {
+		providers := make([]string, 0, len(externalByProvider))
+		for p := range externalByProvider {
+			providers = append(providers, p)
+		}
+		sort.Strings(providers)
+		var parts []string
+		totalExt := 0
+		for _, p := range providers {
+			parts = append(parts, fmt.Sprintf("%s=%d", p, externalByProvider[p]))
+			totalExt += externalByProvider[p]
+		}
+		sink.LogLine(ctx, "stdout", fmt.Sprintf("external services found (%d): %s", totalExt, strings.Join(parts, ", ")))
+	}
 	return nil
 }
 
@@ -292,33 +555,132 @@ func isJSURL(rawURL string) bool {
 		strings.Contains(lower, "/_next/static/")
 }
 
-// fetchBody performs a GET request and returns the response body as a string, limited to maxLen bytes.
-func (s *StaticAnalysisRunner) fetchBody(ctx context.Context, client *httpkit.Client, targetURL string, maxLen int64) (string, error) {
+// looksLikeHTML returns true if the body starts with HTML-like content.
+func looksLikeHTML(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	lower := strings.ToLower(trimmed[:min(500, len(trimmed))])
+	return strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<!doctype") ||
+		strings.Contains(lower, "<head") ||
+		strings.Contains(lower, "<body") ||
+		strings.Contains(lower, "<script")
+}
+
+// isCrawlableURL returns true if a URL looks like an HTML page worth crawling
+// (not a static asset, API endpoint returning JSON, or binary file).
+func isCrawlableURL(rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	// Remove query string for extension check
+	path := lower
+	if idx := strings.IndexByte(path, '?'); idx != -1 {
+		path = path[:idx]
+	}
+	// Remove fragment
+	if idx := strings.IndexByte(path, '#'); idx != -1 {
+		path = path[:idx]
+	}
+
+	// Skip static assets
+	dotIdx := strings.LastIndexByte(path, '.')
+	if dotIdx != -1 {
+		ext := path[dotIdx:]
+		if assetExtensions[ext] {
+			return false
+		}
+		// Also skip common non-HTML extensions
+		switch ext {
+		case ".json", ".xml", ".pdf", ".zip", ".tar", ".gz", ".rar",
+			".doc", ".docx", ".xls", ".xlsx", ".csv",
+			".txt", ".log", ".env", ".yaml", ".yml", ".toml",
+			".sql", ".db", ".sqlite":
+			return false
+		}
+	}
+
+	// Skip obvious API paths that return JSON (not HTML pages)
+	// These are still valuable as discovered URLs but not worth crawling for more JS
+	if strings.Contains(path, "/api/") && !strings.Contains(path, "/api-docs") {
+		return false
+	}
+
+	return true
+}
+
+// fetchBody performs a GET request and returns the response body as a string,
+// limited to maxLen bytes. Retries transient failures (429, 5xx, connect/read
+// timeout) up to 3 attempts with exponential backoff (1s, 2s, 4s). Permanent
+// failures (4xx except 429, invalid URL, scheme errors) bail immediately.
+//
+// authSessions is passed as a parameter rather than read from a struct field
+// so concurrent Run() calls on the singleton runner don't race on it.
+func (s *StaticAnalysisRunner) fetchBody(ctx context.Context, client *httpkit.Client, targetURL string, maxLen int64, authSessions []*httpkit.AuthSession) (string, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			// Backoff: 1s, 2s, 4s. Cancellable.
+			wait := time.Duration(1<<uint(attempt-1)) * time.Second
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		body, err, transient := s.fetchBodyOnce(ctx, client, targetURL, maxLen, authSessions)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if !transient {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+// fetchBodyOnce performs a single GET attempt. Returns (body, err, transient).
+// `transient=true` means the caller should retry (network timeout, 429, 5xx).
+func (s *StaticAnalysisRunner) fetchBodyOnce(ctx context.Context, client *httpkit.Client, targetURL string, maxLen int64, authSessions []*httpkit.AuthSession) (string, error, bool) {
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
 	if err != nil {
-		return "", err
+		return "", err, false
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	for _, sess := range s.authSessions {
+	for _, sess := range authSessions {
 		sess.ApplyToRequest(req)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		// Network-level failure — timeout, DNS, connection reset — are transient.
+		// Use a stringly-typed check because net errors don't implement a common
+		// "transient" interface.
+		msg := err.Error()
+		transient := strings.Contains(msg, "timeout") ||
+			strings.Contains(msg, "connection reset") ||
+			strings.Contains(msg, "connection refused") ||
+			strings.Contains(msg, "EOF") ||
+			strings.Contains(msg, "no such host") == false && strings.Contains(msg, "dial")
+		return "", err, transient
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		// 429 (rate limit), 500, 502, 503, 504 are transient.
+		transient := resp.StatusCode == 429 || resp.StatusCode >= 500
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode), transient
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLen))
 	if err != nil {
-		return "", err
+		// Read errors mid-body are usually transient (connection reset etc.).
+		return "", err, true
 	}
-	return string(body), nil
+	return string(body), nil, false
 }
 
 // extractScriptSrcs parses HTML for <script src="..."> tags and returns absolute URLs.
@@ -831,10 +1193,10 @@ func isAPILikePath(s string) bool {
 var reBuildManifestRoutes = regexp.MustCompile(`"(/[^"]*)":\s*\[`)
 
 // fetchBuildManifest fetches /_next/static/{buildId}/_buildManifest.js and extracts all page routes.
-func (s *StaticAnalysisRunner) fetchBuildManifest(ctx context.Context, client *httpkit.Client, baseURL *url.URL, buildID string) []endpointMatch {
+func (s *StaticAnalysisRunner) fetchBuildManifest(ctx context.Context, client *httpkit.Client, baseURL *url.URL, buildID string, authSessions []*httpkit.AuthSession) []endpointMatch {
 	manifestURL := fmt.Sprintf("%s://%s/_next/static/%s/_buildManifest.js", baseURL.Scheme, baseURL.Host, buildID)
 
-	body, err := s.fetchBody(ctx, client, manifestURL, maxJSBodyLen)
+	body, err := s.fetchBody(ctx, client, manifestURL, maxJSBodyLen, authSessions)
 	if err != nil {
 		return nil
 	}
@@ -909,8 +1271,8 @@ type sourceMapJSON struct {
 // fetchAndParseSourceMap fetches a .js.map file, parses it, and returns:
 // - corpus: all reconstructed source files joined together
 // - sourceFiles: list of source file paths (for route extraction)
-func (s *StaticAnalysisRunner) fetchAndParseSourceMap(ctx context.Context, client *httpkit.Client, mapURL string) (string, []string, error) {
-	body, err := s.fetchBody(ctx, client, mapURL, maxSourceMapLen)
+func (s *StaticAnalysisRunner) fetchAndParseSourceMap(ctx context.Context, client *httpkit.Client, mapURL string, authSessions []*httpkit.AuthSession) (string, []string, error) {
+	body, err := s.fetchBody(ctx, client, mapURL, maxSourceMapLen, authSessions)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1231,8 +1593,10 @@ var secretPatterns = []secretPattern{
 }
 
 // extractSecretsFromJS scans JS/HTML content for secrets and emits them via sink.
-func extractSecretsFromJS(ctx context.Context, sink engine.ResultSink, content, sourceURL string) {
+// Returns the number of secrets emitted (for caller-side diagnostics).
+func extractSecretsFromJS(ctx context.Context, sink engine.ResultSink, content, sourceURL string) int {
 	seen := make(map[string]bool)
+	emitted := 0
 
 	for _, sp := range secretPatterns {
 		matches := sp.re.FindAllString(content, 10) // cap at 10 per pattern per file
@@ -1244,10 +1608,11 @@ func extractSecretsFromJS(ctx context.Context, sink engine.ResultSink, content, 
 			}
 			seen[key] = true
 
-			// Truncate match for storage (some matches can be very long)
+			// Hard cap to avoid runaway matches (e.g., accidental regex that eats whole file),
+			// but keep full JWTs, private keys, and long tokens intact.
 			value := match
-			if len(value) > 200 {
-				value = value[:200] + "..."
+			if len(value) > 8192 {
+				value = value[:8192] + "...[truncated]"
 			}
 
 			ctxStr := fmt.Sprintf("[%s] Found in %s", sp.category, sourceURL)
@@ -1259,6 +1624,236 @@ func extractSecretsFromJS(ctx context.Context, sink engine.ResultSink, content, 
 				Source:     "static-analysis",
 				Severity:   sp.severity,
 			})
+			emitted++
 		}
 	}
+	return emitted
+}
+
+// interestingExternalProviders lists third-party SaaS hosts worth capturing
+// when static-analysis finds them in JS/HTML. Host match is a suffix check
+// (so "supabase.co" matches "xyz.supabase.co"). Order matters: the first match
+// wins, so put more specific entries first.
+var interestingExternalProviders = []struct {
+	host     string
+	provider string
+}{
+	// BaaS / DB-as-a-service — frequently carry anon/JWT keys in the JS
+	{"supabase.co", "supabase"},
+	{"supabase.in", "supabase"},
+	{"firebaseio.com", "firebase"},
+	{"firebaseapp.com", "firebase"},
+	{"firebasedatabase.app", "firebase"},
+	{"cloudfunctions.net", "firebase"},
+	{"hasura.app", "hasura"},
+	{"hasura.io", "hasura"},
+	{"mongodb.net", "mongodb-atlas"},
+	{"planetscale.sh", "planetscale"},
+	{"fauna.com", "faunadb"},
+
+	// Auth providers
+	{"auth0.com", "auth0"},
+	{"okta.com", "okta"},
+	{"oktapreview.com", "okta"},
+	{"clerk.accounts.dev", "clerk"},
+	{"clerk.dev", "clerk"},
+	{"magic.link", "magic"},
+	{"stytch.com", "stytch"},
+
+	// Payment / billing APIs
+	{"api.stripe.com", "stripe"},
+	{"checkout.stripe.com", "stripe"},
+	{"paddle.com", "paddle"},
+	{"chargebee.com", "chargebee"},
+	{"lemonsqueezy.com", "lemonsqueezy"},
+
+	// Communication / email
+	{"api.twilio.com", "twilio"},
+	{"api.sendgrid.com", "sendgrid"},
+	{"api.mailgun.net", "mailgun"},
+	{"api.postmarkapp.com", "postmark"},
+	{"api.resend.com", "resend"},
+
+	// Analytics / feature flags that expose API endpoints
+	{"api.segment.io", "segment"},
+	{"api.amplitude.com", "amplitude"},
+	{"api.posthog.com", "posthog"},
+	{"api.launchdarkly.com", "launchdarkly"},
+	{"app.launchdarkly.com", "launchdarkly"},
+	{"growthbook.io", "growthbook"},
+
+	// Search / content / CMS
+	{"algolia.net", "algolia"},
+	{"algolianet.com", "algolia"},
+	{"typesense.net", "typesense"},
+	{"meilisearch.com", "meilisearch"},
+	{"sanity.io", "sanity"},
+	{"contentful.com", "contentful"},
+	{"ctfassets.net", "contentful"},
+	{"builder.io", "builder-io"},
+	{"strapi.io", "strapi"},
+	{"prismic.io", "prismic"},
+
+	// AWS services (S3, Lambda URL, CloudFront, API Gateway)
+	{"s3.amazonaws.com", "aws-s3"},
+	{"s3-website", "aws-s3"},
+	{"execute-api", "aws-apigw"},
+	{"lambda-url", "aws-lambda"},
+	{"cloudfront.net", "aws-cloudfront"},
+	{"amazonaws.com", "aws"}, // generic fallback for other AWS services
+
+	// GCP / Azure
+	{"appspot.com", "gcp-appspot"},
+	{"run.app", "gcp-cloudrun"},
+	{"azurewebsites.net", "azure-webapp"},
+	{"azurestaticapps.net", "azure-static"},
+	{"blob.core.windows.net", "azure-blob"},
+
+	// PaaS / hosting
+	{"vercel.app", "vercel"},
+	{"netlify.app", "netlify"},
+	{"netlify.com", "netlify"},
+	{"herokuapp.com", "heroku"},
+	{"fly.dev", "fly-io"},
+	{"railway.app", "railway"},
+	{"render.com", "render"},
+	{"ngrok.io", "ngrok"},
+	{"ngrok-free.app", "ngrok"},
+
+	// Dev / git / CI
+	{"api.github.com", "github-api"},
+	{"raw.githubusercontent.com", "github-raw"},
+	{"api.gitlab.com", "gitlab-api"},
+	{"api.bitbucket.org", "bitbucket-api"},
+
+	// Other recon-relevant APIs
+	{"slack.com/api", "slack-api"},
+	{"hooks.slack.com", "slack-webhook"},
+	{"discord.com/api", "discord-api"},
+	{"discordapp.com/api", "discord-api"},
+	{"api.notion.com", "notion"},
+	{"api.airtable.com", "airtable"},
+	{"api.typeform.com", "typeform"},
+	{"api.hubapi.com", "hubspot"},
+	{"api.intercom.io", "intercom"},
+
+	// Maps / geo (may expose API keys)
+	{"maps.googleapis.com", "google-maps"},
+	{"api.mapbox.com", "mapbox"},
+}
+
+// knownNoiseDomains are pure assets/tracking to *always* skip even in
+// capture_all_external mode. Kept narrow — only obvious noise.
+var knownNoiseDomains = []string{
+	"google-analytics.com", "googletagmanager.com", "googlesyndication.com",
+	"doubleclick.net", "gstatic.com", "fonts.googleapis.com", "fonts.gstatic.com",
+	"jsdelivr.net", "unpkg.com", "jquery.com", "bootstrapcdn.com",
+	"fontawesome.com", "use.typekit.net",
+	"hotjar.com", "mouseflow.com", "fullstory.com", "logrocket.com",
+	"sentry.io", "bugsnag.com", "newrelic.com", "datadoghq.com",
+	"facebook.net", "fbcdn.net", "twimg.com", "ytimg.com",
+	"cdnjs.cloudflare.com", "cdn.jsdelivr.net",
+}
+
+// classifyURLKind bucketises an internal URL into "page", "asset", or "endpoint"
+// so downstream tools (and the UI) can iterate on each category independently.
+//
+//   - asset:    JS/CSS/images/fonts/media — things that are fetched but not navigated.
+//                Also: anything under /_next/static/, /static/, /assets/, /dist/, /build/.
+//   - endpoint: API surfaces. Path contains /api/, /rest/, /graphql, /v1/, /v2/, /rpc/
+//                OR the match was extracted from a fetch()/axios()/XHR call (m.source
+//                tells us this) OR it ends in .json.
+//   - page:     everything else. Frontend routes: /, /login, /dashboard, /admin, etc.
+//
+// Hints from the extractor (matchSource) take precedence over URL-shape heuristics
+// because something like `/users` from a fetch() is clearly an endpoint even though
+// the path alone wouldn't reveal it.
+func classifyURLKind(rawURL, matchSource string) string {
+	switch matchSource {
+	case "js_fetch", "js_axios", "graphql", "api_base":
+		return "endpoint"
+	}
+
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "page"
+	}
+	path := strings.ToLower(parsed.Path)
+
+	// Asset extensions
+	if idx := strings.LastIndex(path, "."); idx != -1 {
+		ext := path[idx:]
+		switch ext {
+		case ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx",
+			".css", ".scss", ".less",
+			".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp",
+			".woff", ".woff2", ".ttf", ".eot", ".otf",
+			".mp3", ".mp4", ".webm", ".ogg", ".wav",
+			".pdf", ".zip", ".tar", ".gz",
+			".map", ".wasm":
+			return "asset"
+		case ".json":
+			// .json is usually API output; but build manifests under /_next/static/ are assets
+			if strings.Contains(path, "/_next/static/") || strings.Contains(path, "/static/") {
+				return "asset"
+			}
+			return "endpoint"
+		}
+	}
+
+	// Path prefix heuristics
+	if strings.HasPrefix(path, "/_next/static/") ||
+		strings.HasPrefix(path, "/static/") ||
+		strings.HasPrefix(path, "/assets/") ||
+		strings.HasPrefix(path, "/dist/") ||
+		strings.HasPrefix(path, "/build/") ||
+		strings.HasPrefix(path, "/public/") {
+		return "asset"
+	}
+
+	if strings.Contains(path, "/api/") ||
+		strings.Contains(path, "/rest/") ||
+		strings.HasPrefix(path, "/graphql") ||
+		strings.Contains(path, "/graphql/") ||
+		strings.Contains(path, "/rpc/") ||
+		strings.Contains(path, "/v1/") ||
+		strings.Contains(path, "/v2/") ||
+		strings.Contains(path, "/v3/") {
+		return "endpoint"
+	}
+
+	return "page"
+}
+
+// classifyExternalProvider returns the provider slug and true if the URL's host
+// matches a known interesting SaaS provider (Option A whitelist).
+func classifyExternalProvider(rawURL string) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	pathed := host + parsed.Path // for matches like "slack.com/api"
+	for _, p := range interestingExternalProviders {
+		if strings.Contains(pathed, p.host) || strings.HasSuffix(host, p.host) || host == p.host {
+			return p.provider, true
+		}
+	}
+	return "", false
+}
+
+// isKnownNoiseDomain is the safety net for fallback B (capture_all_external): skip
+// CDNs, analytics, and font/asset hosts even when capturing everything external.
+func isKnownNoiseDomain(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(parsed.Hostname())
+	for _, n := range knownNoiseDomains {
+		if host == n || strings.HasSuffix(host, "."+n) {
+			return true
+		}
+	}
+	return false
 }

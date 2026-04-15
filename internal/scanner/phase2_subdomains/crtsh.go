@@ -3,16 +3,29 @@ package phase2
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"reconx/internal/engine"
 	"reconx/internal/httpkit"
 	"reconx/internal/models"
 	"reconx/internal/tools"
 )
+
+// crt.sh frequently returns 5xx when their backend is saturated. Retry a few
+// times with exponential backoff before falling back to the CLI tool.
+var crtshRetryBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+// transientCrtshError tags 5xx / network failures so the caller knows a retry
+// is worth attempting. Anything else (parse error, 4xx) is considered permanent.
+type transientCrtshError struct{ err error }
+
+func (e *transientCrtshError) Error() string { return e.err.Error() }
+func (e *transientCrtshError) Unwrap() error { return e.err }
 
 // CrtshRunner discovers subdomains via crt.sh certificate transparency logs.
 type CrtshRunner struct{}
@@ -27,13 +40,48 @@ func (c *CrtshRunner) Run(ctx context.Context, input *engine.PhaseInput, sink en
 	sink.LogLine(ctx, "stdout", fmt.Sprintf("Querying crt.sh for *.%s", domain))
 
 	client := httpkit.NewClient(input.Config)
-	subdomains, err := c.queryCrtsh(ctx, domain, client)
-	if err != nil {
-		sink.LogLine(ctx, "stderr", fmt.Sprintf("crt.sh API failed: %v, trying alternative...", err))
-		// Fallback: try with crtsher if available
+
+	// Try the HTTP API with retries on transient 5xx / network failures.
+	// crt.sh returns 502/503 often when saturated; a few seconds later it
+	// typically recovers, so retrying avoids a hard fallback to crtsher.
+	var subdomains []string
+	var lastErr error
+	attempts := 1 + len(crtshRetryBackoff)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			wait := crtshRetryBackoff[attempt-1]
+			sink.LogLine(ctx, "stderr", fmt.Sprintf("crt.sh retry %d/%d in %s: %v", attempt, attempts-1, wait, lastErr))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		subdomains, lastErr = c.queryCrtsh(ctx, domain, client)
+		if lastErr == nil {
+			break
+		}
+		var transient *transientCrtshError
+		if !errors.As(lastErr, &transient) {
+			break // permanent error — don't retry
+		}
+	}
+
+	if lastErr != nil {
+		// HTTP API exhausted; try crtsher binary if it's installed. Otherwise
+		// degrade gracefully: log a clear hint and return zero subdomains so
+		// the rest of the chain still runs.
+		if tools.CheckBinary("crtsher") != nil {
+			sink.LogLine(ctx, "stderr", fmt.Sprintf("crt.sh API unavailable after %d attempts: %v", attempts, lastErr))
+			sink.LogLine(ctx, "stderr", "crtsher binary not found in PATH (optional fallback) — skipping crtsh phase; install crtsher or retry later")
+			return nil
+		}
+		sink.LogLine(ctx, "stderr", fmt.Sprintf("crt.sh API unavailable after %d attempts (%v), falling back to crtsher binary", attempts, lastErr))
+		var err error
 		subdomains, err = c.queryCrtsher(ctx, domain, sink)
 		if err != nil {
-			return fmt.Errorf("crt.sh query failed: %w", err)
+			sink.LogLine(ctx, "stderr", fmt.Sprintf("crtsher also failed: %v — skipping crtsh phase", err))
+			return nil
 		}
 	}
 
@@ -75,17 +123,22 @@ func (c *CrtshRunner) queryCrtsh(ctx context.Context, domain string, client *htt
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// Network-level errors (timeouts, connection resets) are worth retrying.
+		return nil, &transientCrtshError{err: err}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("crt.sh returned status %d", resp.StatusCode)
+		err := fmt.Errorf("crt.sh returned status %d", resp.StatusCode)
+		if resp.StatusCode >= 500 {
+			return nil, &transientCrtshError{err: err}
+		}
+		return nil, err
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &transientCrtshError{err: err}
 	}
 
 	var entries []struct {

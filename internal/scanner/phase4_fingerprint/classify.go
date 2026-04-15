@@ -68,6 +68,9 @@ func (c *ClassifyRunner) classifyHost(ctx context.Context, client *httpkit.Clien
 		url = "http://" + host
 		req, _ = http.NewRequestWithContext(ctx, "GET", url, nil)
 		req.Header.Set("User-Agent", "Mozilla/5.0")
+		for _, sess := range authSessions {
+			sess.ApplyToRequest(req)
+		}
 		resp, err = client.Do(req)
 		if err != nil {
 			return

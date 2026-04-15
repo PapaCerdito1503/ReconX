@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"sort"
 
 	"reconx/internal/models"
 )
@@ -339,6 +341,72 @@ func (s *DBSink) AddSecret(ctx context.Context, sec *models.Secret) error {
 	s.emit(EventNewSecret, sec)
 	s.incrementResultCount(ctx)
 	return nil
+}
+
+func (s *DBSink) AddEndpointSchema(ctx context.Context, e *models.EndpointSchema) error {
+	if e.ID == "" {
+		e.ID = models.NewID()
+	}
+	e.WorkspaceID = s.workspaceID
+	e.ScanJobID = &s.scanJobID
+	if e.CreatedAt == "" {
+		e.CreatedAt = models.Now()
+	}
+
+	// Marshal slice/map fields to JSON for TEXT columns. Empty → "[]" / "{}" so
+	// the UNIQUE constraint on body_keys has a stable collation value.
+	// Sort slices so two scans that discovered the same body in different order
+	// still collide on the UNIQUE key and upsert cleanly.
+	sortIfStringSlice(e.BodyKeys)
+	sortIfStringSlice(e.QueryParams)
+	bodyKeys, _ := marshalJSONFallback(e.BodyKeys, "[]")
+	queryParams, _ := marshalJSONFallback(e.QueryParams, "[]")
+	headers, _ := marshalJSONFallback(e.Headers, "{}")
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO endpoint_schemas
+			(id, workspace_id, url, method, body_keys, query_params, headers,
+			 framework, operation_name, source_js_url, confidence, scan_job_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workspace_id, url, method, body_keys, framework) DO UPDATE SET
+			query_params  = excluded.query_params,
+			headers       = excluded.headers,
+			operation_name = COALESCE(NULLIF(excluded.operation_name, ''), operation_name),
+			source_js_url = excluded.source_js_url,
+			confidence    = MAX(endpoint_schemas.confidence, excluded.confidence),
+			scan_job_id   = excluded.scan_job_id
+	`, e.ID, e.WorkspaceID, e.URL, e.Method, bodyKeys, queryParams, headers,
+		e.Framework, e.OperationName, e.SourceJSURL, e.Confidence, e.ScanJobID, e.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("inserting endpoint schema: %w", err)
+	}
+
+	s.emit(EventNewEndpointSchema, e)
+	s.incrementResultCount(ctx)
+	return nil
+}
+
+// marshalJSONFallback marshals v to JSON. If v is nil or marshals to "null",
+// returns the provided fallback string (e.g. "[]" or "{}") so DB columns stay
+// parseable and UNIQUE indexes collate predictably.
+func marshalJSONFallback(v any, fallback string) (string, error) {
+	if v == nil {
+		return fallback, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return fallback, err
+	}
+	return string(b), nil
+}
+
+// sortIfStringSlice sorts in place when the value is a []string. Used to
+// normalize body_keys / query_params before marshalling so UNIQUE constraint
+// dedup works regardless of source-order.
+func sortIfStringSlice(v any) {
+	if ss, ok := v.([]string); ok {
+		sort.Strings(ss)
+	}
 }
 
 func (s *DBSink) AddSiteClassification(ctx context.Context, c *models.SiteClassification) error {

@@ -322,3 +322,23 @@ func (s *Server) listClassifications(w http.ResponseWriter, r *http.Request) {
 		[]string{"id", "workspace_id", "subdomain_id", "url", "site_type", "infra_type", "waf_detected", "cdn_detected", "ssl_grade", "evidence", "created_at"},
 		"", nil)
 }
+
+func (s *Server) listEndpointSchemas(w http.ResponseWriter, r *http.Request) {
+	var extra string
+	var args []any
+	if url := r.URL.Query().Get("url"); url != "" {
+		extra = "url = ?"
+		args = append(args, url)
+	}
+	if fw := r.URL.Query().Get("framework"); fw != "" {
+		if extra != "" {
+			extra += " AND "
+		}
+		extra += "framework = ?"
+		args = append(args, fw)
+	}
+	s.paginatedList(w, r, "endpoint_schemas",
+		[]string{"id", "workspace_id", "url", "method", "body_keys", "query_params", "headers",
+			"framework", "operation_name", "source_js_url", "confidence", "scan_job_id", "created_at"},
+		extra, args)
+}

@@ -29,10 +29,20 @@ export interface ReconNode {
   targetCount?: number
 }
 
+// URLKindFilter kept as an alias for backwards compat with existing callers,
+// but edge.filter now holds any tag string — the valid set depends on the
+// parent's result type (see utils/filterRegistry).
+export type URLKindFilter = string
+
 export interface ReconEdge {
   id: string
   from: string
   to: string
+  // Optional per-tag filter. Values are tag strings whose meaning depends on
+  // the parent's result type (e.g. "page" for urls, "alive" for subdomains,
+  // "critical" for secrets). When set, only rows whose precomputed tags
+  // intersect this list flow through to the child. Omitted = pass everything.
+  filter?: string[]
 }
 
 export interface ReconGraph {
@@ -63,6 +73,7 @@ interface ReconSessionStore {
   removeNode: (nodeId: string) => void
   connectNodes: (from: string, to: string) => void
   disconnectNodes: (edgeId: string) => void
+  setEdgeFilter: (edgeId: string, filter: string[] | undefined) => void
   moveNode: (nodeId: string, x: number, y: number) => void
   updateNode: (nodeId: string, patch: Partial<ReconNode>) => void
   setChainRunState: (runState: ChainRunState) => void
@@ -134,6 +145,16 @@ export const useReconSession = create<ReconSessionStore>((set) => ({
       },
     }
   }),
+  setEdgeFilter: (edgeId, filter) => set((s) => ({
+    graph: {
+      ...s.graph,
+      edges: s.graph.edges.map((e) =>
+        e.id === edgeId
+          ? { ...e, filter: filter && filter.length > 0 ? filter : undefined }
+          : e,
+      ),
+    },
+  })),
   disconnectNodes: (edgeId) => set((s) => ({
     graph: {
       ...s.graph,

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 
 	"reconx/internal/config"
 	"reconx/internal/httpkit"
@@ -72,6 +73,7 @@ type PhaseInput struct {
 	ScanJobID       string
 	ProxyURL        string                // proxy URL for external tool env injection
 	AuthSessions    []*httpkit.AuthSession // active auth sessions for authenticated crawling
+	DB              *sql.DB               // database handle for mid-run queries (e.g., concurrent JS discovery)
 }
 
 // TargetFilter allows scoping tool execution to specific targets.
@@ -106,5 +108,6 @@ type ResultSink interface {
 	AddCloudAsset(ctx context.Context, c *models.CloudAsset) error
 	AddSecret(ctx context.Context, s *models.Secret) error
 	AddSiteClassification(ctx context.Context, c *models.SiteClassification) error
+	AddEndpointSchema(ctx context.Context, e *models.EndpointSchema) error
 	LogLine(ctx context.Context, stream string, line string)
 }

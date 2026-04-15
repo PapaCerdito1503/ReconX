@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"reconx/internal/config"
@@ -104,18 +105,12 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 	filterCodes := getFFUFStringOption(tc, "filter_codes", "404")
 	followRedirects := getFFUFBoolOption(tc, "follow_redirects", true)
 	autoCalibrate := getFFUFBoolOption(tc, "auto_calibrate", true)
-	maxTimeSeconds := 0
-	if tc.Timeout != "" {
-		if d, err := time.ParseDuration(tc.Timeout); err == nil {
-			// End ffuf slightly before the engine deadline so it can flush partial output.
-			if d > 30*time.Second {
-				maxTimeSeconds = int(d.Seconds()) - 10
-			}
-		}
-	}
-	if maxTimeSeconds > 0 {
-		sink.LogLine(ctx, "stdout", fmt.Sprintf("ffuf max runtime per target: %ds", maxTimeSeconds))
-	}
+
+	// Per-target caps so a single slow/blackholed target can't stall the whole tool run.
+	perTargetMaxSeconds := getFFUFIntOption(tc, "per_target_max_seconds", 600)
+	requestTimeoutSeconds := getFFUFIntOption(tc, "request_timeout_seconds", 10)
+	idleThresholdSeconds := getFFUFIntOption(tc, "idle_threshold_seconds", 180)
+	sink.LogLine(ctx, "stdout", fmt.Sprintf("ffuf per-target cap: %ds (idle watchdog: %ds)", perTargetMaxSeconds, idleThresholdSeconds))
 
 	// If following redirects, remove 301,302 from match codes (ffuf reports final response)
 	if followRedirects {
@@ -185,8 +180,11 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 		if tc.RateLimit != nil && *tc.RateLimit > 0 {
 			args = append(args, "-rate", fmt.Sprintf("%d", *tc.RateLimit))
 		}
-		if maxTimeSeconds > 0 {
-			args = append(args, "-maxtime", strconv.Itoa(maxTimeSeconds))
+		if perTargetMaxSeconds > 0 {
+			args = append(args, "-maxtime", strconv.Itoa(perTargetMaxSeconds))
+		}
+		if requestTimeoutSeconds > 0 {
+			args = append(args, "-timeout", strconv.Itoa(requestTimeoutSeconds))
 		}
 		args = append(args, tc.ExtraArgs...)
 
@@ -194,6 +192,15 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 		for _, sess := range input.AuthSessions {
 			args = append(args, sess.CLIHeaders()...)
 		}
+
+		// Per-target context: bounds this target's runtime even if ffuf ignores -maxtime.
+		perTargetCtx, perTargetCancel := context.WithTimeout(ctx, time.Duration(perTargetMaxSeconds+30)*time.Second)
+
+		// Idle-output watchdog: cancels perTargetCtx if no line has been emitted for too long.
+		// Guards against TCP-level hangs that ffuf itself doesn't catch.
+		var lastLineNano atomic.Int64
+		lastLineNano.Store(time.Now().UnixNano())
+		var idleTripped atomic.Bool
 
 		heartbeatDone := make(chan struct{})
 		go func(target string) {
@@ -203,7 +210,7 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 				select {
 				case <-heartbeatDone:
 					return
-				case <-ctx.Done():
+				case <-perTargetCtx.Done():
 					return
 				case <-ticker.C:
 					sink.LogLine(ctx, "stdout", fmt.Sprintf("ffuf still running on %s ...", target))
@@ -211,7 +218,30 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 			}
 		}(target)
 
-		result, err := tools.RunToolWithProxy(ctx, "ffuf", args, input.ProxyURL, func(stream, line string) {
+		watchdogDone := make(chan struct{})
+		go func(target string) {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchdogDone:
+					return
+				case <-perTargetCtx.Done():
+					return
+				case <-ticker.C:
+					idleSec := time.Since(time.Unix(0, lastLineNano.Load())).Seconds()
+					if idleSec > float64(idleThresholdSeconds) {
+						idleTripped.Store(true)
+						sink.LogLine(ctx, "stderr", fmt.Sprintf("ffuf idle >%ds on %s — killing target", idleThresholdSeconds, target))
+						perTargetCancel()
+						return
+					}
+				}
+			}
+		}(target)
+
+		result, err := tools.RunToolWithProxy(perTargetCtx, "ffuf", args, input.ProxyURL, func(stream, line string) {
+			lastLineNano.Store(time.Now().UnixNano())
 			sink.LogLine(ctx, stream, line)
 
 			// Parse newline-delimited JSON records for live result streaming.
@@ -233,6 +263,8 @@ func (f *FFUFRunner) Run(ctx context.Context, input *engine.PhaseInput, sink eng
 			addFFUFResult(liveCtx, r, target, sink, seenURLs)
 		})
 		close(heartbeatDone)
+		close(watchdogDone)
+		perTargetCancel()
 
 		persistCtx := ctx
 		if persistCtx.Err() != nil {
@@ -429,6 +461,30 @@ func getFFUFBoolOption(tc config.ToolConfig, key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+// getFFUFIntOption reads an int option from tool config, with fallback.
+func getFFUFIntOption(tc config.ToolConfig, key string, fallback int) int {
+	if tc.Options == nil {
+		return fallback
+	}
+	v, ok := tc.Options[key]
+	if !ok {
+		return fallback
+	}
+	switch val := v.(type) {
+	case int:
+		return val
+	case int64:
+		return int(val)
+	case float64:
+		return int(val)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+			return n
+		}
+	}
+	return fallback
 }
 
 // removeRedirectCodes strips 301,302,303,307,308 from a comma-separated code list.

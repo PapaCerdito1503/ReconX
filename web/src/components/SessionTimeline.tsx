@@ -33,8 +33,8 @@ export function SessionTimeline({ steps, currentStepIndex, onSelectStep }: Props
   }
 
   return (
-    <div className="py-3 px-2 space-y-1 overflow-y-auto">
-      <div className="text-[9px] font-mono text-muted uppercase tracking-wider px-2 mb-2">
+    <div className="h-full overflow-y-auto overflow-x-hidden py-3 px-2 space-y-1">
+      <div className="text-[9px] font-mono text-muted uppercase tracking-wider px-2 mb-2 sticky top-0 bg-surface py-1 z-10">
         Session
       </div>
       {steps.map((step, i) => {

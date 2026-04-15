@@ -25,6 +25,7 @@ const (
 	EventNewURL         EventType = "result.new_url"
 	EventNewScreenshot  EventType = "result.new_screenshot"
 	EventNewCloudAsset  EventType = "result.new_cloud_asset"
+	EventNewEndpointSchema EventType = "result.new_endpoint_schema"
 )
 
 // Event is emitted by the engine during scan execution.
