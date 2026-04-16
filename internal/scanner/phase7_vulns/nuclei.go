@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"reconx/internal/config"
 	"reconx/internal/engine"
+	"reconx/internal/httpkit"
 	"reconx/internal/models"
 	"reconx/internal/scanner"
 	"reconx/internal/tools"
@@ -30,66 +32,7 @@ func (n *NucleiRunner) Run(ctx context.Context, input *engine.PhaseInput, sink e
 	os.WriteFile(inputFile, []byte(strings.Join(targets, "\n")), 0644)
 
 	tc := input.Config.GetToolConfig("nuclei")
-	args := []string{"-l", inputFile, "-jsonl", "-silent"}
-
-	// Severity filter
-	if opts := tc.Options; opts != nil {
-		if sev, ok := opts["severity"].([]any); ok {
-			var sevStrs []string
-			for _, s := range sev {
-				if str, ok := s.(string); ok {
-					sevStrs = append(sevStrs, str)
-				}
-			}
-			if len(sevStrs) > 0 {
-				args = append(args, "-severity", strings.Join(sevStrs, ","))
-			}
-		}
-		// Tags
-		if tags, ok := opts["tags"].([]any); ok {
-			var tagStrs []string
-			for _, t := range tags {
-				if str, ok := t.(string); ok {
-					tagStrs = append(tagStrs, str)
-				}
-			}
-			if len(tagStrs) > 0 {
-				args = append(args, "-tags", strings.Join(tagStrs, ","))
-			}
-		}
-		// Exclude tags
-		if etags, ok := opts["exclude_tags"].([]any); ok {
-			var etagStrs []string
-			for _, t := range etags {
-				if str, ok := t.(string); ok {
-					etagStrs = append(etagStrs, str)
-				}
-			}
-			if len(etagStrs) > 0 {
-				args = append(args, "-exclude-tags", strings.Join(etagStrs, ","))
-			}
-		}
-	}
-
-	// Rate limit
-	if tc.RateLimit != nil && *tc.RateLimit > 0 {
-		args = append(args, "-rate-limit", fmt.Sprintf("%d", *tc.RateLimit))
-	}
-
-	// Custom templates path
-	if opts := tc.Options; opts != nil {
-		if tplPath, ok := opts["templates_path"].(string); ok && tplPath != "" {
-			args = append(args, "-t", tplPath)
-		}
-	}
-
-	args = append(args, tc.ExtraArgs...)
-
-	// Authenticated scanning: inject workspace auth headers via nuclei's -H flag.
-	// CLIHeaders() returns ["-H", "K: V", "-H", ...] which nuclei's CLI understands.
-	for _, sess := range input.AuthSessions {
-		args = append(args, sess.CLIHeaders()...)
-	}
+	args := buildNucleiArgs(inputFile, tc, input.AuthSessions)
 
 	sink.LogLine(ctx, "stdout", fmt.Sprintf("Running nuclei on %d targets", len(targets)))
 
@@ -110,6 +53,148 @@ func (n *NucleiRunner) Run(ctx context.Context, input *engine.PhaseInput, sink e
 	}
 
 	return nil
+}
+
+// buildNucleiArgs assembles the nuclei CLI invocation from the per-tool config
+// and active auth sessions. Extracted so the arg construction is unit-testable
+// without invoking the actual binary.
+//
+// Native options (under tc.Options or tc top-level) take precedence over
+// equivalents the user might have stuffed into ExtraArgs, but ExtraArgs is
+// still appended so power-users can pass anything the runner doesn't surface.
+func buildNucleiArgs(inputFile string, tc config.ToolConfig, sessions []*httpkit.AuthSession) []string {
+	args := []string{"-l", inputFile, "-jsonl", "-silent"}
+
+	opts := tc.Options
+	if opts == nil {
+		opts = map[string]any{}
+	}
+
+	if vals := stringSliceOpt(opts, "severity"); len(vals) > 0 {
+		args = append(args, "-severity", strings.Join(vals, ","))
+	}
+	if vals := stringSliceOpt(opts, "tags"); len(vals) > 0 {
+		args = append(args, "-tags", strings.Join(vals, ","))
+	}
+	if vals := stringSliceOpt(opts, "exclude_tags"); len(vals) > 0 {
+		args = append(args, "-exclude-tags", strings.Join(vals, ","))
+	}
+
+	// Stealth knobs — defaults of nuclei (concurrency=25, bulk-size=25, ~150 r/s)
+	// are loud enough to trip most WAFs. Surfacing these natively so the user
+	// doesn't have to guess via ExtraArgs.
+	if tc.RateLimit != nil && *tc.RateLimit > 0 {
+		args = append(args, "-rate-limit", fmt.Sprintf("%d", *tc.RateLimit))
+	}
+	if v, ok := intOpt(opts, "concurrency"); ok && v > 0 {
+		args = append(args, "-c", fmt.Sprintf("%d", v))
+	}
+	if v, ok := intOpt(opts, "bulk_size"); ok && v > 0 {
+		args = append(args, "-bs", fmt.Sprintf("%d", v))
+	}
+	if v, ok := intOpt(opts, "timeout"); ok && v > 0 {
+		args = append(args, "-timeout", fmt.Sprintf("%d", v))
+	}
+	if v, ok := intOpt(opts, "retries"); ok && v >= 0 {
+		args = append(args, "-retries", fmt.Sprintf("%d", v))
+	}
+
+	// Custom headers — array of "Key: Value" strings. Useful for User-Agent
+	// spoofing (the nuclei default UA is fingerprinted by every commercial WAF)
+	// and for one-off auth tokens not covered by AuthSession.
+	for _, h := range stringSliceOpt(opts, "headers") {
+		args = append(args, "-H", h)
+	}
+
+	// Boolean toggles
+	if boolOpt(opts, "disable_update_check") {
+		args = append(args, "-disable-update-check")
+	}
+	if boolOpt(opts, "no_color") {
+		args = append(args, "-no-color")
+	}
+
+	// Custom templates path
+	if tplPath, ok := opts["templates_path"].(string); ok && tplPath != "" {
+		args = append(args, "-t", tplPath)
+	}
+
+	args = append(args, tc.ExtraArgs...)
+
+	// Authenticated scanning: inject workspace auth headers via nuclei's -H flag.
+	// CLIHeaders() returns ["-H", "K: V", "-H", ...] which nuclei's CLI understands.
+	for _, sess := range sessions {
+		args = append(args, sess.CLIHeaders()...)
+	}
+
+	return args
+}
+
+// stringSliceOpt extracts a []string from an option that may have arrived as
+// []any (JSON/YAML loader default), []string, or a single comma-separated
+// string. Empty entries are skipped.
+func stringSliceOpt(opts map[string]any, key string) []string {
+	v, ok := opts[key]
+	if !ok {
+		return nil
+	}
+	var out []string
+	switch arr := v.(type) {
+	case []any:
+		for _, a := range arr {
+			if s, ok := a.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+	case []string:
+		for _, s := range arr {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	case string:
+		for _, s := range strings.Split(arr, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func intOpt(opts map[string]any, key string) (int, bool) {
+	v, ok := opts[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case string:
+		var out int
+		if _, err := fmt.Sscanf(n, "%d", &out); err == nil {
+			return out, true
+		}
+	}
+	return 0, false
+}
+
+func boolOpt(opts map[string]any, key string) bool {
+	v, ok := opts[key]
+	if !ok {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		return b == "true" || b == "1" || b == "yes"
+	}
+	return false
 }
 
 type nucleiResult struct {

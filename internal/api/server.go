@@ -78,6 +78,7 @@ func (s *Server) NewRouter() *chi.Mux {
 				r.Get("/secrets", s.listSecrets)
 				r.Get("/classifications", s.listClassifications)
 				r.Get("/endpoint-schemas", s.listEndpointSchemas)
+				r.Get("/html-forms", s.listHTMLForms)
 				r.Get("/export", s.exportWorkspace)
 
 				// Auth Credentials
@@ -108,6 +109,10 @@ func (s *Server) NewRouter() *chi.Mux {
 		// Config
 		r.Get("/config", s.getConfig)
 		r.Put("/config", s.updateConfig)
+
+		// Presets
+		r.Get("/presets", s.listPresets)
+		r.Get("/presets/{name}", s.getPreset)
 
 		// System
 		r.Get("/tools/check", s.checkTools)

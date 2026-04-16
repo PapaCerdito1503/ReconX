@@ -52,6 +52,7 @@ var toolMeta = map[string]struct {
 	"cmseek":       {Accepts: []string{"domain", "subdomains"}, Produces: []string{"technologies"}},
 	"gowitness":    {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"screenshots"}},
 	"static-analysis": {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"secrets", "urls", "parameters"}},
+	"dynamic-browser": {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"html_forms", "urls"}},
 
 	// Phase 6 - Cloud
 	"bucket_enum":  {Accepts: []string{"domain", "subdomains"}, Produces: []string{"cloud_assets"}},

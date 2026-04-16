@@ -227,7 +227,3 @@ func (s *Server) setWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
 	w.Write(encoded)
 }
 
-func (s *Server) exportWorkspace(w http.ResponseWriter, r *http.Request) {
-	// TODO: implement full export (JSON/CSV)
-	writeError(w, 501, "export not yet implemented")
-}

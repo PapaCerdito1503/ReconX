@@ -56,10 +56,20 @@ func (a *AuthSession) Login(ctx context.Context, client *Client) error {
 
 	case models.AuthTypeCookie:
 		if a.Credential.Token != nil {
-			header := http.Header{}
-			header.Add("Cookie", *a.Credential.Token)
-			req := &http.Request{Header: header}
-			a.cookies = req.Cookies()
+			tok := strings.TrimSpace(*a.Credential.Token)
+			// If the user pasted a full Cookie header ("name=val; other=val2")
+			// we parse it as such. If they pasted just a value with no "=",
+			// fall back to the credential Name as the cookie name — this is
+			// the common case for users who name the cred "PHPSESSID" and
+			// paste only the session value.
+			if strings.Contains(tok, "=") {
+				header := http.Header{}
+				header.Add("Cookie", tok)
+				req := &http.Request{Header: header}
+				a.cookies = req.Cookies()
+			} else if tok != "" && a.Credential.Name != "" {
+				a.cookies = []*http.Cookie{{Name: a.Credential.Name, Value: tok}}
+			}
 		}
 		return nil
 
@@ -345,6 +355,22 @@ func (a *AuthSession) CookieHeader() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.cookieHeader()
+}
+
+// Cookies returns a defensive copy of the parsed cookies. Callers that need
+// structured cookie data (e.g. CDP clients setting cookies in a headless
+// browser via Network.setCookies) should use this instead of CookieHeader,
+// because Chromium silently drops a Cookie header injected via
+// Network.setExtraHTTPHeaders — only the cookie engine populates it.
+func (a *AuthSession) Cookies() []*http.Cookie {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	out := make([]*http.Cookie, len(a.cookies))
+	for i, c := range a.cookies {
+		copy := *c
+		out[i] = &copy
+	}
+	return out
 }
 
 // CLIHeaders returns auth as -H "Key: Value" CLI args for tools like katana/ffuf.

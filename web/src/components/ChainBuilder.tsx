@@ -4,6 +4,7 @@ import { Play, Pause, RotateCcw, Link2, Trash2, Filter, RefreshCw, Plus, Minus, 
 import type { ChainRunState, NodeStatus, ReconEdge, ReconNode } from '../store/reconSession'
 import type { ToolRegistryEntry } from '../api/client'
 import { filterRegistry, hasFiltersFor } from '../utils/filterRegistry'
+import { PresetSelector } from './PresetSelector'
 
 interface Props {
   nodes: ReconNode[]
@@ -29,6 +30,7 @@ interface Props {
   getEdgeClass?: (fromNodeId: string, toNodeId: string) => 'direct' | 'domain-fallback' | 'incompatible'
   getToolCompatibility?: (fromNodeId: string, toToolName: string) => 'direct' | 'domain-fallback' | 'incompatible'
   onAddToolAndLink?: (fromNodeId: string, toToolName: string) => void
+  onPresetChange?: (toolOverrides: Record<string, any>) => void
 }
 
 const statusClass: Record<NodeStatus, string> = {
@@ -60,6 +62,7 @@ export function ChainBuilder({
   getEdgeClass,
   getToolCompatibility,
   onAddToolAndLink,
+  onPresetChange,
 }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null)
   // Inner transformed/sized layer. All node coordinates live in its
@@ -317,6 +320,9 @@ export function ChainBuilder({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {onPresetChange && (
+            <PresetSelector onPresetChange={onPresetChange} />
+          )}
           <button
             onClick={runState === 'paused' ? onResume : onStart}
             className="px-2.5 py-1 rounded bg-accent/15 border border-accent/25 text-accent text-[10px] font-mono hover:bg-accent/25"

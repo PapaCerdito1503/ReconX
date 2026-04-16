@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"reconx/internal/models"
+	"reconx/internal/scanner/classify"
 )
 
 // DBSink implements ResultSink by writing to SQLite and publishing events.
@@ -234,15 +235,28 @@ func (s *DBSink) AddDiscoveredURL(ctx context.Context, u *models.DiscoveredURL) 
 		u.CreatedAt = models.Now()
 	}
 
+	// Compute kind if the caller did not set it.
+	if u.Kind == nil {
+		signals := classify.URLSignals{
+			URL:         u.URL,
+			Source:      u.Source,
+			ContentType: derefStr(u.ContentType),
+			StatusCode:  derefInt(u.StatusCode),
+		}
+		kind := classify.Classify(signals)
+		u.Kind = &kind
+	}
+
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO discovered_urls (id, workspace_id, subdomain_id, url, status_code, content_type, content_length, redirect_location, source, scan_job_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO discovered_urls (id, workspace_id, subdomain_id, url, status_code, content_type, content_length, redirect_location, source, kind, scan_job_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(workspace_id, url) DO UPDATE SET
 			status_code = COALESCE(excluded.status_code, status_code),
 			content_type = COALESCE(excluded.content_type, content_type),
 			redirect_location = COALESCE(excluded.redirect_location, redirect_location),
+			kind = COALESCE(excluded.kind, kind),
 			scan_job_id = excluded.scan_job_id
-	`, u.ID, u.WorkspaceID, u.SubdomainID, u.URL, u.StatusCode, u.ContentType, u.ContentLength, u.RedirectLocation, u.Source, u.ScanJobID, u.CreatedAt)
+	`, u.ID, u.WorkspaceID, u.SubdomainID, u.URL, u.StatusCode, u.ContentType, u.ContentLength, u.RedirectLocation, u.Source, u.Kind, u.ScanJobID, u.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("inserting discovered url: %w", err)
 	}
@@ -250,6 +264,22 @@ func (s *DBSink) AddDiscoveredURL(ctx context.Context, u *models.DiscoveredURL) 
 	s.emit(EventNewURL, u)
 	s.incrementResultCount(ctx)
 	return nil
+}
+
+// derefStr safely dereferences a *string, returning "" for nil.
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// derefInt safely dereferences a *int, returning 0 for nil.
+func derefInt(i *int) int {
+	if i == nil {
+		return 0
+	}
+	return *i
 }
 
 func (s *DBSink) AddParameter(ctx context.Context, p *models.Parameter) error {
@@ -269,6 +299,11 @@ func (s *DBSink) AddParameter(ctx context.Context, p *models.Parameter) error {
 	if err != nil {
 		return fmt.Errorf("inserting parameter: %w", err)
 	}
+
+	// Promote the associated discovered URL to endpoint (it has a parameter now).
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE discovered_urls SET kind = 'endpoint' WHERE workspace_id = ? AND url = ? AND (kind IS NULL OR kind != 'endpoint')`,
+		s.workspaceID, p.URL)
 
 	s.incrementResultCount(ctx)
 	return nil
@@ -381,7 +416,59 @@ func (s *DBSink) AddEndpointSchema(ctx context.Context, e *models.EndpointSchema
 		return fmt.Errorf("inserting endpoint schema: %w", err)
 	}
 
+	// Promote the associated discovered URL to endpoint (it has a schema now).
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE discovered_urls SET kind = 'endpoint' WHERE workspace_id = ? AND url = ? AND (kind IS NULL OR kind != 'endpoint')`,
+		s.workspaceID, e.URL)
+
 	s.emit(EventNewEndpointSchema, e)
+	s.incrementResultCount(ctx)
+	return nil
+}
+
+func (s *DBSink) AddHTMLForm(ctx context.Context, f *models.HTMLForm) error {
+	if f.ID == "" {
+		f.ID = models.NewID()
+	}
+	f.WorkspaceID = s.workspaceID
+	f.ScanJobID = &s.scanJobID
+	if f.CreatedAt == "" {
+		f.CreatedAt = models.Now()
+	}
+	if f.Source == "" {
+		f.Source = "dynamic-browser"
+	}
+
+	// Marshal the field array to JSON. The slice itself is sorted by field name
+	// before marshalling so two scans of the same form land on the same UNIQUE
+	// key regardless of DOM ordering.
+	sortedFields := append([]models.FormField(nil), f.Fields...)
+	sort.Slice(sortedFields, func(i, j int) bool {
+		return sortedFields[i].Name < sortedFields[j].Name
+	})
+	fieldsJSON, _ := marshalJSONFallback(sortedFields, "[]")
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO html_forms
+			(id, workspace_id, page_url, action_url, method, enctype,
+			 fields_json, source, scan_job_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workspace_id, page_url, action_url, method, fields_json) DO UPDATE SET
+			enctype     = excluded.enctype,
+			source      = excluded.source,
+			scan_job_id = excluded.scan_job_id
+	`, f.ID, f.WorkspaceID, f.PageURL, f.ActionURL, f.Method, f.Enctype,
+		fieldsJSON, f.Source, f.ScanJobID, f.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("inserting html form: %w", err)
+	}
+
+	// Promote the associated discovered URL to endpoint (it has a form now).
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE discovered_urls SET kind = 'endpoint' WHERE workspace_id = ? AND url = ? AND (kind IS NULL OR kind != 'endpoint')`,
+		s.workspaceID, f.PageURL)
+
+	s.emit(EventNewHTMLForm, f)
 	s.incrementResultCount(ctx)
 	return nil
 }

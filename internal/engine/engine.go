@@ -24,6 +24,80 @@ func stringOrDefault(s *string, def string) string {
 	return *s
 }
 
+// ScanOptions carries optional per-scan knobs that callers can set without
+// touching the engine's global config.
+type ScanOptions struct {
+	// ToolOverrides are per-tool config overrides applied on top of the base
+	// config for this scan only. Keys are tool names; values are merged using
+	// the same precedence rules as workspace overrides.
+	ToolOverrides map[string]config.ToolConfig
+}
+
+// applyToolOverrides returns a shallow copy of cfg with ToolOverrides merged
+// in. The original cfg is never mutated.
+func applyToolOverrides(cfg *config.Config, overrides map[string]config.ToolConfig) *config.Config {
+	if len(overrides) == 0 {
+		return cfg
+	}
+	// Copy top-level struct (shallow).
+	copied := *cfg
+	// Deep-copy the Tools map so we don't mutate the shared config.
+	if cfg.Tools != nil {
+		copied.Tools = make(map[string]config.ToolConfig, len(cfg.Tools)+len(overrides))
+		for k, v := range cfg.Tools {
+			copied.Tools[k] = v
+		}
+	} else {
+		copied.Tools = make(map[string]config.ToolConfig, len(overrides))
+	}
+	for toolName, override := range overrides {
+		base, exists := copied.Tools[toolName]
+		if !exists {
+			copied.Tools[toolName] = override
+			continue
+		}
+		mergeToolConfig(&base, &override)
+		copied.Tools[toolName] = base
+	}
+	return &copied
+}
+
+// mergeToolConfig applies non-zero overlay fields onto base (in-place).
+// Mirrors config.mergeToolConfig but lives here to avoid an import cycle.
+func mergeToolConfig(base, overlay *config.ToolConfig) {
+	if overlay.Enabled != nil {
+		base.Enabled = overlay.Enabled
+	}
+	if overlay.Threads != nil {
+		base.Threads = overlay.Threads
+	}
+	if overlay.Timeout != "" {
+		base.Timeout = overlay.Timeout
+	}
+	if overlay.RateLimit != nil {
+		base.RateLimit = overlay.RateLimit
+	}
+	if len(overlay.ExtraArgs) > 0 {
+		base.ExtraArgs = overlay.ExtraArgs
+	}
+	if overlay.Options != nil {
+		if base.Options == nil {
+			base.Options = make(map[string]any)
+		}
+		for k, v := range overlay.Options {
+			base.Options[k] = v
+		}
+	}
+	if overlay.WordlistOverrides != nil {
+		if base.WordlistOverrides == nil {
+			base.WordlistOverrides = make(map[string]string)
+		}
+		for k, v := range overlay.WordlistOverrides {
+			base.WordlistOverrides[k] = v
+		}
+	}
+}
+
 // Engine orchestrates the recon pipeline.
 type Engine struct {
 	db       *sql.DB
@@ -51,6 +125,67 @@ func (e *Engine) Bus() *EventBus {
 func (e *Engine) RegisterTool(t ToolRunner) {
 	phase := t.Phase()
 	e.tools[phase] = append(e.tools[phase], t)
+}
+
+// RunWorkflowWithOptions executes a workflow applying per-scan options.
+func (e *Engine) RunWorkflowWithOptions(ctx context.Context, workspaceID string, wf *workflow.Workflow, opts ScanOptions) error {
+	phases := wf.EnabledPhases()
+	phaseIDs := make([]PhaseID, 0, len(phases))
+	enabledTools := make(map[PhaseID]map[string]bool)
+	for _, p := range phases {
+		pid := PhaseID(p.ID)
+		phaseIDs = append(phaseIDs, pid)
+		enabledTools[pid] = make(map[string]bool)
+		for _, t := range p.EnabledTools() {
+			enabledTools[pid][t.Name] = true
+		}
+	}
+	return e.runPhasesWithOptions(ctx, workspaceID, phaseIDs, enabledTools, opts)
+}
+
+// RunPhasesWithOptions executes specific phases applying per-scan options.
+func (e *Engine) RunPhasesWithOptions(ctx context.Context, workspaceID string, phases []int, opts ScanOptions) error {
+	phaseIDs := make([]PhaseID, len(phases))
+	for i, p := range phases {
+		phaseIDs[i] = PhaseID(p)
+	}
+	return e.runPhasesWithOptions(ctx, workspaceID, phaseIDs, nil, opts)
+}
+
+// RunToolWithOptions executes a single tool applying per-scan options.
+func (e *Engine) RunToolWithOptions(ctx context.Context, workspaceID string, toolName string, opts ScanOptions) error {
+	for phaseID, tools := range e.tools {
+		for _, t := range tools {
+			if t.Name() == toolName {
+				input, err := e.buildInputWithOptions(ctx, workspaceID, phaseID, opts)
+				if err != nil {
+					return err
+				}
+				return e.runSingleTool(ctx, workspaceID, phaseID, t, input)
+			}
+		}
+	}
+	return fmt.Errorf("tool %q not found", toolName)
+}
+
+// RunToolWithTargetsAndOptions executes a single tool scoped to specific
+// targets and applying per-scan options.
+func (e *Engine) RunToolWithTargetsAndOptions(ctx context.Context, workspaceID string, toolName string, targets *TargetFilter, opts ScanOptions) error {
+	if targets.IsEmpty() {
+		return e.RunToolWithOptions(ctx, workspaceID, toolName, opts)
+	}
+	for phaseID, tools := range e.tools {
+		for _, t := range tools {
+			if t.Name() == toolName {
+				input, err := e.buildFilteredInputWithOptions(ctx, workspaceID, phaseID, targets, opts)
+				if err != nil {
+					return err
+				}
+				return e.runSingleTool(ctx, workspaceID, phaseID, t, input)
+			}
+		}
+	}
+	return fmt.Errorf("tool %q not found", toolName)
 }
 
 // RunWorkflow executes a workflow for a workspace.
@@ -114,6 +249,61 @@ func (e *Engine) RunToolWithTargets(ctx context.Context, workspaceID string, too
 		}
 	}
 	return fmt.Errorf("tool %q not found", toolName)
+}
+
+func (e *Engine) runPhasesWithOptions(ctx context.Context, workspaceID string, phases []PhaseID, enabledTools map[PhaseID]map[string]bool, opts ScanOptions) error {
+	// Sort phases in order
+	sort.Slice(phases, func(i, j int) bool { return phases[i] < phases[j] })
+
+	e.eventBus.Publish(Event{
+		Type:        EventScanStarted,
+		WorkspaceID: workspaceID,
+		Data:        map[string]any{"phases": phases},
+	})
+
+	for _, phaseID := range phases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		tools := e.toolsForPhase(phaseID, enabledTools)
+		if len(tools) == 0 {
+			continue
+		}
+
+		e.eventBus.Publish(Event{
+			Type:        EventPhaseStarted,
+			WorkspaceID: workspaceID,
+			Phase:       int(phaseID),
+			Data:        map[string]any{"phase_name": PhaseName(phaseID), "tool_count": len(tools)},
+		})
+
+		input, err := e.buildInputWithOptions(ctx, workspaceID, phaseID, opts)
+		if err != nil {
+			return fmt.Errorf("building input for phase %d: %w", phaseID, err)
+		}
+
+		if err := e.runToolsConcurrently(ctx, workspaceID, phaseID, tools, input); err != nil {
+			return fmt.Errorf("phase %d: %w", phaseID, err)
+		}
+
+		if phaseID == PhaseSubdomains {
+			e.ensureRootDomain(ctx, workspaceID, input.Workspace.Domain)
+		}
+
+		e.eventBus.Publish(Event{
+			Type:        EventPhaseCompleted,
+			WorkspaceID: workspaceID,
+			Phase:       int(phaseID),
+		})
+	}
+
+	e.eventBus.Publish(Event{
+		Type:        EventScanCompleted,
+		WorkspaceID: workspaceID,
+	})
+
+	return nil
 }
 
 func (e *Engine) runPhases(ctx context.Context, workspaceID string, phases []PhaseID, enabledTools map[PhaseID]map[string]bool) error {
@@ -329,6 +519,26 @@ func (e *Engine) runSingleTool(ctx context.Context, workspaceID string, phaseID 
 	}
 
 	return runErr
+}
+
+// buildInputWithOptions builds a PhaseInput with per-scan tool overrides applied.
+func (e *Engine) buildInputWithOptions(ctx context.Context, workspaceID string, phaseID PhaseID, opts ScanOptions) (*PhaseInput, error) {
+	input, err := e.buildInput(ctx, workspaceID, phaseID)
+	if err != nil {
+		return nil, err
+	}
+	input.Config = applyToolOverrides(input.Config, opts.ToolOverrides)
+	return input, nil
+}
+
+// buildFilteredInputWithOptions is like buildFilteredInput but applies opts.
+func (e *Engine) buildFilteredInputWithOptions(ctx context.Context, workspaceID string, phaseID PhaseID, targets *TargetFilter, opts ScanOptions) (*PhaseInput, error) {
+	input, err := e.buildFilteredInput(ctx, workspaceID, phaseID, targets)
+	if err != nil {
+		return nil, err
+	}
+	input.Config = applyToolOverrides(input.Config, opts.ToolOverrides)
+	return input, nil
 }
 
 // buildInput gathers data from previous phases as input for the current phase.

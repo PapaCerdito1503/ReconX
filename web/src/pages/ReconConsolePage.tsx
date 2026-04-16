@@ -12,6 +12,7 @@ import { SessionTimeline } from '../components/SessionTimeline'
 import { AuthModal } from '../components/AuthModal'
 import { ChainBuilder } from '../components/ChainBuilder'
 import { Crosshair, Zap, Square } from 'lucide-react'
+import { ExportButton } from '../components/ExportButton'
 import { classifyURL, URL_KIND_STYLES } from '../utils/urlClassify'
 import { computeTagsForRow, hasFiltersFor } from '../utils/filterRegistry'
 
@@ -78,6 +79,7 @@ const defaultSortMap: Record<string, string> = {
   technologies: 'name', vulnerabilities: 'severity', secrets: 'secret_type',
   screenshots: 'url', cloud_assets: 'provider', historical_urls: 'url',
   classifications: 'url', dns: 'record_type', whois: 'domain',
+  html_forms: 'page_url',
 }
 
 const columnDefs: Record<string, { columns: any[]; getId: (row: any) => string }> = {
@@ -220,6 +222,23 @@ const columnDefs: Record<string, { columns: any[]; getId: (row: any) => string }
       { key: 'org', label: 'Org', mono: true },
     ],
   },
+  html_forms: {
+    getId: (r) => r.id,
+    columns: [
+      { key: 'page_url', label: 'Page', mono: true },
+      { key: 'method', label: 'Method', mono: true },
+      { key: 'action_url', label: 'Action', mono: true, className: 'text-muted' },
+      {
+        key: 'fields_json', label: 'Fields', mono: true,
+        render: (r: any) => {
+          try {
+            const arr = JSON.parse(r.fields_json || '[]')
+            return <span className="text-accent">{Array.isArray(arr) ? arr.length : '?'}</span>
+          } catch { return '?' }
+        },
+      },
+    ],
+  },
 }
 
 // Map result types to API fetch functions. Query string includes sort params.
@@ -237,6 +256,7 @@ const fetchMap: Record<string, (wsId: string, qs: string) => Promise<any>> = {
   classifications: (id, qs) => api.listClassifications(id, qs),
   dns: (id, qs) => api.listDNS(id, qs),
   whois: (id, qs) => api.listWhois(id, qs),
+  html_forms: (id, qs) => api.listHTMLForms(id, qs),
 }
 
 const MAX_RESULTS_PER_PAGE = 500
@@ -306,6 +326,7 @@ const toolResultMap: Record<string, string[]> = {
   katana: ['urls'], ffuf: ['urls'], feroxbuster: ['urls'], gowitness: ['screenshots'], cmseek: ['technologies'],
   paramspider: ['parameters'], jsluice: ['urls', 'secrets'], secretfinder: ['secrets'],
   'static-analysis': ['urls', 'secrets'],
+  'dynamic-browser': ['html_forms', 'urls'],
   bucket_enum: ['cloud_assets'], gitdork: ['urls'], js_secrets: ['secrets'],
   nuclei: ['vulnerabilities'],
   whois: ['whois'], dns: ['dns'], waybackurls: ['historical_urls'], gau: ['historical_urls'],
@@ -394,6 +415,11 @@ export function ReconConsolePage() {
   const [scanLogs, setScanLogs] = useState<Array<{ stream: string; line: string; timestamp?: string }>>([])
   const [toolRegistry, setToolRegistry] = useState<Record<number, ToolRegistryEntry[]>>({})
   const [connectionHint, setConnectionHint] = useState<string | null>(null)
+  // Active preset tool overrides — applied to every scan launched from this page.
+  const [toolOverrides, setToolOverrides] = useState<Record<string, any>>({})
+  const handlePresetChange = useCallback((overrides: Record<string, any>) => {
+    setToolOverrides(overrides)
+  }, [])
   const prevWorkspaceRef = useRef(workspaceId)
   const nodeStepRef = useRef<Record<string, string>>({})
   const stepNodeRef = useRef<Record<string, string>>({})
@@ -556,12 +582,13 @@ export function ReconConsolePage() {
       await api.startScan(workspaceId, {
         tool: node.toolName,
         ...(targets ? { targets } : {}),
+        ...(Object.keys(toolOverrides).length > 0 ? { tool_overrides: toolOverrides } : {}),
       })
     } catch {
       updateStep(stepId, { status: 'failed' })
       updateNode(node.id, { status: 'failed' })
     }
-  }, [workspaceId, steps, resolveTargetsForNode, addStep, updateNode, setState, updateStep])
+  }, [workspaceId, steps, resolveTargetsForNode, addStep, updateNode, setState, updateStep, toolOverrides])
 
   const scheduleGraph = useCallback(() => {
     if (graph.runState !== 'running' || schedulingRef.current) return
@@ -1078,13 +1105,14 @@ export function ReconConsolePage() {
       await api.startScan(workspaceId, {
         tool: toolName,
         ...(targets ? { targets } : {}),
+        ...(Object.keys(toolOverrides).length > 0 ? { tool_overrides: toolOverrides } : {}),
       })
       // scanJobId will be captured from the WebSocket scan.started event
     } catch {
       updateStep(stepId, { status: 'failed' })
       setState('reviewing')
     }
-  }, [workspaceId, selectedIds, selectedDataType, steps, addStep, setState, updateStep])
+  }, [workspaceId, selectedIds, selectedDataType, steps, addStep, setState, updateStep, toolOverrides])
 
   const handleAddGraphNode = useCallback((toolName: string, x: number, y: number) => {
     const nodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -1238,6 +1266,9 @@ export function ReconConsolePage() {
             {state === 'reviewing' && `${resultData.length} results — select targets for next step`}
           </p>
         </div>
+        {workspaceId && (
+          <ExportButton workspaceId={workspaceId} />
+        )}
         <button
           onClick={handleStopRunningJobs}
           disabled={runningCount === 0}
@@ -1279,6 +1310,7 @@ export function ReconConsolePage() {
         getEdgeClass={getEdgeClass}
         getToolCompatibility={getToolCompatibility}
         onAddToolAndLink={handleAddToolAndLink}
+        onPresetChange={handlePresetChange}
       />
 
       {/* 3-Panel Layout */}
@@ -1294,13 +1326,16 @@ export function ReconConsolePage() {
 
         {/* Center: Results */}
         <div className="flex-1 min-w-0 flex flex-col">
-          {/* Result type pills for multi-output tools */}
+          {/* Result type pills for multi-output tools + Export button */}
           {(() => {
             const types = selectedStep ? (toolResultMap[selectedStep.toolName] || ['subdomains']) : []
-            if (types.length <= 1) return null
+            const activeType = selectedDataType || (types[0] ?? 'urls')
+            const showPills = types.length > 1
+            const showBar = showPills || resultData.length > 0
+            if (!showBar) return null
             return (
-              <div className="flex gap-1 mb-2 px-1">
-                {types.map((t) => (
+              <div className="flex items-center gap-1 mb-2 px-1">
+                {showPills && types.map((t) => (
                   <button
                     key={t}
                     onClick={() => loadResults(t, undefined, undefined, selectedStep?.scanJobId)}
@@ -1313,6 +1348,16 @@ export function ReconConsolePage() {
                     {t}
                   </button>
                 ))}
+                <div className="ml-auto">
+                  {workspaceId && (
+                    <ExportButton
+                      workspaceId={workspaceId}
+                      type={activeType}
+                      scanJobId={selectedStep?.scanJobId}
+                      selectedIds={selectedIds.size > 0 ? Array.from(selectedIds) : undefined}
+                    />
+                  )}
+                </div>
               </div>
             )
           })()}
@@ -1324,12 +1369,12 @@ export function ReconConsolePage() {
                 <p className="text-xs text-muted/50 mt-1">Pick a tool from the right panel to begin</p>
               </div>
             </div>
-          ) : state === 'running' && resultData.length === 0 ? (
+          ) : (selectedStep?.status === 'running' || (!selectedStep && state === 'running')) && resultData.length === 0 ? (
             <div className="flex-1 flex items-center justify-center bg-surface border border-border rounded-lg">
               <div className="text-center">
                 <div className="w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto mb-4" />
                 <p className="text-sm font-mono text-accent">
-                  Running {runningCount} scan{runningCount === 1 ? '' : 's'}...
+                  {selectedStep ? `Running ${selectedStep.toolName}...` : `Running ${runningCount} scan${runningCount === 1 ? '' : 's'}...`}
                 </p>
                 <p className="text-xs text-muted/50 mt-1">Results stream live as they are discovered</p>
               </div>

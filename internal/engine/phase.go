@@ -109,5 +109,6 @@ type ResultSink interface {
 	AddSecret(ctx context.Context, s *models.Secret) error
 	AddSiteClassification(ctx context.Context, c *models.SiteClassification) error
 	AddEndpointSchema(ctx context.Context, e *models.EndpointSchema) error
+	AddHTMLForm(ctx context.Context, f *models.HTMLForm) error
 	LogLine(ctx context.Context, stream string, line string)
 }

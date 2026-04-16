@@ -21,6 +21,7 @@ type DiscoveredURL struct {
 	ContentLength    *int    `json:"content_length,omitempty" db:"content_length"`
 	RedirectLocation *string `json:"redirect_location,omitempty" db:"redirect_location"`
 	Source           string  `json:"source" db:"source"`
+	Kind             *string `json:"kind,omitempty" db:"kind"`
 	ScanJobID        *string `json:"scan_job_id,omitempty" db:"scan_job_id"`
 	CreatedAt        string  `json:"created_at" db:"created_at"`
 }

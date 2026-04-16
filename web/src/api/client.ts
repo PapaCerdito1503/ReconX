@@ -13,7 +13,21 @@ async function request<T>(path: string, opts?: RequestInit): Promise<T> {
   return res.json()
 }
 
+export interface PresetSummary {
+  name: string
+  display_name: string
+  description: string
+}
+
+export interface Preset extends PresetSummary {
+  tool_overrides: Record<string, any>
+}
+
 export const api = {
+  // Presets
+  listPresets: () => request<PresetSummary[]>('/presets'),
+  getPreset: (name: string) => request<Preset>(`/presets/${name}`),
+
   // Workspaces
   listWorkspaces: () => request<any[]>('/workspaces'),
   createWorkspace: (data: { domain: string; name?: string; description?: string }) =>
@@ -23,7 +37,7 @@ export const api = {
   getWorkspaceStats: (id: string) => request<any>(`/workspaces/${id}/stats`),
 
   // Scans
-  startScan: (wsId: string, data: { workflow?: string; phases?: number[]; tool?: string; targets?: TargetFilter }) =>
+  startScan: (wsId: string, data: { workflow?: string; phases?: number[]; tool?: string; targets?: TargetFilter; tool_overrides?: Record<string, any> }) =>
     request<any>(`/workspaces/${wsId}/scans`, { method: 'POST', body: JSON.stringify(data) }),
   listScans: (wsId: string) => request<any[]>(`/workspaces/${wsId}/scans`),
   cancelScan: (wsId: string, jobId: string) =>
@@ -45,6 +59,7 @@ export const api = {
   listScreenshots: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/screenshots${params}`),
   listCloudAssets: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/cloud-assets${params}`),
   listEndpointSchemas: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/endpoint-schemas${params}`),
+  listHTMLForms: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/html-forms${params}`),
 
   // Auth Credentials
   listAuth: (wsId: string) => request<any[]>(`/workspaces/${wsId}/auth`),

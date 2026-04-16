@@ -31,6 +31,7 @@ func (s *ffufMockSink) AddSiteClassification(context.Context, *models.SiteClassi
 	return nil
 }
 func (s *ffufMockSink) AddEndpointSchema(context.Context, *models.EndpointSchema) error { return nil }
+func (s *ffufMockSink) AddHTMLForm(context.Context, *models.HTMLForm) error              { return nil }
 func (s *ffufMockSink) LogLine(context.Context, string, string) {}
 func (s *ffufMockSink) AddDiscoveredURL(_ context.Context, u *models.DiscoveredURL) error {
 	s.urls = append(s.urls, *u)

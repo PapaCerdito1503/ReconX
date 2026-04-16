@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"reconx/internal/config"
 	"reconx/internal/engine"
 	"reconx/internal/models"
 )
@@ -21,10 +22,11 @@ var (
 )
 
 type startScanRequest struct {
-	Workflow string               `json:"workflow,omitempty"`
-	Phases   []int                `json:"phases,omitempty"`
-	Tool     string               `json:"tool,omitempty"`
-	Targets  *engine.TargetFilter `json:"targets,omitempty"`
+	Workflow      string                        `json:"workflow,omitempty"`
+	Phases        []int                         `json:"phases,omitempty"`
+	Tool          string                        `json:"tool,omitempty"`
+	Targets       *engine.TargetFilter          `json:"targets,omitempty"`
+	ToolOverrides map[string]config.ToolConfig  `json:"tool_overrides,omitempty"`
 }
 
 func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
@@ -105,26 +107,28 @@ func (s *Server) startScan(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}()
 
+		opts := engine.ScanOptions{ToolOverrides: req.ToolOverrides}
+
 		var err error
 		switch {
 		case req.Tool != "" && !req.Targets.IsEmpty():
-			err = s.Engine.RunToolWithTargets(ctx, wsID, req.Tool, req.Targets)
+			err = s.Engine.RunToolWithTargetsAndOptions(ctx, wsID, req.Tool, req.Targets, opts)
 		case req.Tool != "":
-			err = s.Engine.RunTool(ctx, wsID, req.Tool)
+			err = s.Engine.RunToolWithOptions(ctx, wsID, req.Tool, opts)
 		case len(req.Phases) > 0:
-			err = s.Engine.RunPhases(ctx, wsID, req.Phases)
+			err = s.Engine.RunPhasesWithOptions(ctx, wsID, req.Phases, opts)
 		case req.Workflow != "":
 			wf, ok := s.Workflows.Get(req.Workflow)
 			if !ok {
 				return
 			}
-			err = s.Engine.RunWorkflow(ctx, wsID, wf)
+			err = s.Engine.RunWorkflowWithOptions(ctx, wsID, wf, opts)
 		default:
 			wf, ok := s.Workflows.Get(s.Config.General.DefaultWorkflow)
 			if !ok {
 				return
 			}
-			err = s.Engine.RunWorkflow(ctx, wsID, wf)
+			err = s.Engine.RunWorkflowWithOptions(ctx, wsID, wf, opts)
 		}
 		_ = err // errors already logged per-tool in engine
 	}()

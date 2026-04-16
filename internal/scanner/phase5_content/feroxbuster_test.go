@@ -190,6 +190,7 @@ func (s *feroxMockSink) AddSiteClassification(context.Context, *models.SiteClass
 	return nil
 }
 func (s *feroxMockSink) AddEndpointSchema(context.Context, *models.EndpointSchema) error { return nil }
+func (s *feroxMockSink) AddHTMLForm(context.Context, *models.HTMLForm) error              { return nil }
 func (s *feroxMockSink) LogLine(context.Context, string, string)                          {}
 func (s *feroxMockSink) AddDiscoveredURL(_ context.Context, u *models.DiscoveredURL) error {
 	s.urls = append(s.urls, *u)

@@ -6,7 +6,13 @@
 
 export type URLKind = 'page' | 'asset' | 'endpoint' | 'external'
 
-export function classifyURL(row: { url?: string; source?: string }): URLKind {
+export function classifyURL(row: { url?: string; source?: string; kind?: string }): URLKind {
+  // Server-side authoritative classification takes precedence.
+  if (row.kind && (['page', 'asset', 'endpoint', 'external'] as string[]).includes(row.kind)) {
+    return row.kind as URLKind
+  }
+
+  // Fallback: client-side heuristic for legacy rows without a kind value.
   const source = String(row.source || '')
   if (source.startsWith('ext:')) return 'external'
   if (source === 'static-analysis:page') return 'page'

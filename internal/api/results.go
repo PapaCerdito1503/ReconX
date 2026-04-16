@@ -267,7 +267,7 @@ func (s *Server) listDiscoveredURLs(w http.ResponseWriter, r *http.Request) {
 		args = append(args, code)
 	}
 	s.paginatedList(w, r, "discovered_urls",
-		[]string{"id", "workspace_id", "subdomain_id", "url", "status_code", "content_type", "content_length", "redirect_location", "source", "created_at"},
+		[]string{"id", "workspace_id", "subdomain_id", "url", "status_code", "content_type", "content_length", "redirect_location", "source", "kind", "created_at"},
 		extra, args)
 }
 
@@ -340,5 +340,18 @@ func (s *Server) listEndpointSchemas(w http.ResponseWriter, r *http.Request) {
 	s.paginatedList(w, r, "endpoint_schemas",
 		[]string{"id", "workspace_id", "url", "method", "body_keys", "query_params", "headers",
 			"framework", "operation_name", "source_js_url", "confidence", "scan_job_id", "created_at"},
+		extra, args)
+}
+
+func (s *Server) listHTMLForms(w http.ResponseWriter, r *http.Request) {
+	var extra string
+	var args []any
+	if url := r.URL.Query().Get("page_url"); url != "" {
+		extra = "page_url = ?"
+		args = append(args, url)
+	}
+	s.paginatedList(w, r, "html_forms",
+		[]string{"id", "workspace_id", "page_url", "action_url", "method", "enctype",
+			"fields_json", "source", "scan_job_id", "created_at"},
 		extra, args)
 }
