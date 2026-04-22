@@ -3,7 +3,7 @@ import { clsx } from 'clsx'
 import {
   Globe, Server, Code2, FileSearch, Cloud,
   Bug, Settings, Wrench, LayoutDashboard, List, Workflow,
-  Crosshair, Eye, Cpu, History, Search, Fingerprint, Camera, Key, Shield, Waypoints, Braces
+  Crosshair, Eye, Cpu, History, Search, Fingerprint, Camera, Key, Shield, Waypoints, Braces, Hand
 } from 'lucide-react'
 
 const mainNav = [
@@ -18,6 +18,7 @@ const workspaceNav = [
   { to: '/recon', icon: Waypoints, label: 'Recon Console' },
   { to: '/scans', icon: Eye, label: 'Scans' },
   { to: '/auth', icon: Shield, label: 'Auth' },
+  { to: '/manual-requests', icon: Hand, label: 'Manual Requests' },
   { to: '/subdomains', icon: Globe, label: 'Subdomains' },
   { to: '/dns', icon: Cpu, label: 'DNS Records' },
   { to: '/whois', icon: Search, label: 'WHOIS' },

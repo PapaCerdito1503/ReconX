@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
-import { api, type TargetFilter, type ToolRegistryEntry } from '../api/client'
+import { api, type TargetFilter, type ToolRegistryEntry, type ToolDescriptor } from '../api/client'
 import { useWebSocket } from '../hooks/useWebSocket'
 import { useStore } from '../store'
 import { useReconSession, type ReconStep, type ReconNode } from '../store/reconSession'
@@ -15,6 +15,12 @@ import { Crosshair, Zap, Square } from 'lucide-react'
 import { ExportButton } from '../components/ExportButton'
 import { classifyURL, URL_KIND_STYLES } from '../utils/urlClassify'
 import { computeTagsForRow, hasFiltersFor } from '../utils/filterRegistry'
+import { validateEdge, validateNode, workspaceTargetDescriptor, type EdgeStatus } from '../utils/chainValidator'
+
+// WORKSPACE_NODE_TOOL is the synthetic toolName used for the Workspace
+// Target root node. The ChainBuilder recognizes it and renders distinctly;
+// the chain validator treats it as a source producing "domain".
+export const WORKSPACE_NODE_TOOL = '__workspace__'
 
 // URL kind classification + pill. Shared utility lives in utils/urlClassify —
 // the pill is local here because styling is view-specific.
@@ -382,16 +388,38 @@ function hostnamesForResultType(rows: any[], resultType: string): string[] {
   if (resultType === 'urls' || resultType === 'historical_urls') {
     return dedupe(rows.map((r) => hostnameFromURL(r.url)).filter(Boolean) as string[])
   }
-  if (resultType === 'technologies' || resultType === 'screenshots' || resultType === 'classifications' || resultType === 'parameters') {
+  if (resultType === 'technologies' || resultType === 'screenshots' || resultType === 'classifications' || resultType === 'parameters' || resultType === 'vulnerabilities') {
+    return dedupe(rows.map((r) => hostnameFromURL(r.url)).filter(Boolean) as string[])
+  }
+  if (resultType === 'secrets') {
+    return dedupe(rows.map((r) => hostnameFromURL(r.source_url)).filter(Boolean) as string[])
+  }
+  if (resultType === 'cloud_assets') {
     return dedupe(rows.map((r) => hostnameFromURL(r.url)).filter(Boolean) as string[])
   }
   return []
 }
 
-function hasHostBridge(sourceProduces: string[], targetAccepts: string[]): boolean {
-  if (!targetAccepts.includes('subdomains')) return false
-  const hostish = new Set(['subdomains', 'urls', 'historical_urls', 'technologies', 'screenshots', 'classifications', 'parameters'])
-  return sourceProduces.some((p) => hostish.has(p))
+// descriptorForTool returns the structured descriptor for a tool name.
+// Falls back to a synthetic descriptor derived from the legacy accepts /
+// produces arrays when the backend hasn't migrated the runner yet — lets
+// older deployments keep working during a rolling upgrade.
+function descriptorForTool(toolMap: Map<string, ToolRegistryEntry>, name: string): ToolDescriptor | null {
+  if (name === WORKSPACE_NODE_TOOL) return workspaceTargetDescriptor()
+  const entry = toolMap.get(name)
+  if (!entry) return null
+  if (entry.descriptor) return entry.descriptor
+  return {
+    name: entry.name,
+    display_name: entry.name,
+    phase: entry.phase,
+    phase_name: entry.phase_name,
+    risk: 'active',
+    inputs: entry.accepts.map((t) => ({ type: t, required: t !== 'domain' })),
+    outputs: entry.produces.map((t) => ({ type: t })),
+    requirements: {},
+    execution: 'batch',
+  }
 }
 
 export function ReconConsolePage() {
@@ -403,7 +431,7 @@ export function ReconConsolePage() {
     toggleSelected, selectAll, clearSelection,
     setSelectedDataType, reset,
     addNode, removeNode, connectNodes, disconnectNodes, moveNode, updateNode,
-    setEdgeFilter,
+    setEdgeFilter, setNodeOptions,
     setChainRunState, startChain, pauseChain, resumeChain, resetChain,
   } = useReconSession()
 
@@ -469,29 +497,55 @@ export function ReconConsolePage() {
   const allTools = Object.values(toolRegistry).flat()
   const toolMap = new Map(allTools.map((t) => [t.name, t]))
 
-  const compatibilityForTools = useCallback((sourceToolName: string, targetToolName: string): 'direct' | 'domain-fallback' | 'incompatible' => {
-    const sourceTool = toolMap.get(sourceToolName)
-    const targetTool = toolMap.get(targetToolName)
-    if (!sourceTool || !targetTool) return 'incompatible'
-
-    const direct = sourceTool.produces.some((p) => targetTool.accepts.includes(p))
-    if (direct || hasHostBridge(sourceTool.produces, targetTool.accepts)) return 'direct'
-    if (targetTool.accepts.includes('domain')) return 'domain-fallback'
-    return 'incompatible'
+  // Strict compatibility. Returns 'valid' (edge/node can run), 'unrelated'
+  // (edge is allowed but contributes nothing), or 'invalid' (would leave
+  // a required input unsatisfied). There is no 'domain-fallback' anymore
+  // — tools that need a domain must connect to the Workspace Target node.
+  const compatibilityForTools = useCallback((sourceToolName: string, targetToolName: string): EdgeStatus => {
+    const sourceDesc = descriptorForTool(toolMap, sourceToolName)
+    const targetDesc = descriptorForTool(toolMap, targetToolName)
+    if (!sourceDesc || !targetDesc) return 'invalid'
+    return validateEdge(sourceDesc, targetDesc).status
   }, [toolMap])
 
-  const getEdgeClass = useCallback((fromNodeId: string, toNodeId: string): 'direct' | 'domain-fallback' | 'incompatible' => {
+  const getEdgeClass = useCallback((fromNodeId: string, toNodeId: string): EdgeStatus => {
     const fromNode = graph.nodes.find((n) => n.id === fromNodeId)
     const toNode = graph.nodes.find((n) => n.id === toNodeId)
-    if (!fromNode || !toNode) return 'incompatible'
+    if (!fromNode || !toNode) return 'invalid'
     return compatibilityForTools(fromNode.toolName, toNode.toolName)
   }, [graph.nodes, compatibilityForTools])
 
-  const getToolCompatibility = useCallback((fromNodeId: string, toToolName: string): 'direct' | 'domain-fallback' | 'incompatible' => {
+  const getToolCompatibility = useCallback((fromNodeId: string, toToolName: string): EdgeStatus => {
     const fromNode = graph.nodes.find((n) => n.id === fromNodeId)
-    if (!fromNode) return 'incompatible'
+    if (!fromNode) return 'invalid'
     return compatibilityForTools(fromNode.toolName, toToolName)
   }, [graph.nodes, compatibilityForTools])
+
+  // Aggregate validation per node: a node is runnable when every required
+  // input type has at least one parent producing it. Used to disable the
+  // Run button and to annotate nodes in the UI.
+  const nodeValidations = useMemo(() => {
+    const result: Record<string, ReturnType<typeof validateNode>> = {}
+    for (const node of graph.nodes) {
+      if (node.toolName === WORKSPACE_NODE_TOOL) continue
+      const targetDesc = descriptorForTool(toolMap, node.toolName)
+      if (!targetDesc) continue
+      const parentDescs: ToolDescriptor[] = []
+      for (const edge of graph.edges) {
+        if (edge.to !== node.id) continue
+        const parent = graph.nodes.find((n) => n.id === edge.from)
+        if (!parent) continue
+        const d = descriptorForTool(toolMap, parent.toolName)
+        if (d) parentDescs.push(d)
+      }
+      result[node.id] = validateNode(targetDesc, parentDescs)
+    }
+    return result
+  }, [graph.nodes, graph.edges, toolMap])
+
+  const chainHasInvalidNodes = useMemo(() =>
+    Object.values(nodeValidations).some((v) => v.status === 'invalid'),
+    [nodeValidations])
 
   const incomingByNode = useCallback((nodeId: string) => graph.edges.filter((e) => e.to === nodeId), [graph.edges])
   const outgoingByNode = useCallback((nodeId: string) => graph.edges.filter((e) => e.from === nodeId), [graph.edges])
@@ -578,11 +632,21 @@ export function ReconConsolePage() {
     updateNode(node.id, { status: 'running', resultType, targetCount })
     setState('running')
 
+    // Merge preset-wide overrides with this node's own options. Node options
+    // win on key collision — the user edited them explicitly for this node.
+    const mergedOverrides: Record<string, any> = { ...toolOverrides }
+    if (node.options && Object.keys(node.options).length > 0) {
+      mergedOverrides[node.toolName] = {
+        ...(mergedOverrides[node.toolName] || {}),
+        ...node.options,
+      }
+    }
+
     try {
       await api.startScan(workspaceId, {
         tool: node.toolName,
         ...(targets ? { targets } : {}),
-        ...(Object.keys(toolOverrides).length > 0 ? { tool_overrides: toolOverrides } : {}),
+        ...(Object.keys(mergedOverrides).length > 0 ? { tool_overrides: mergedOverrides } : {}),
       })
     } catch {
       updateStep(stepId, { status: 'failed' })
@@ -596,6 +660,13 @@ export function ReconConsolePage() {
     try {
       for (const node of graph.nodes) {
         if (node.status !== 'pending') continue
+        // Workspace Target is a virtual source — it doesn't launch a scan,
+        // it just provides the workspace domain. Mark it completed so children
+        // downstream stop seeing a "pending parent" and proceed.
+        if (node.toolName === WORKSPACE_NODE_TOOL) {
+          updateNode(node.id, { status: 'completed', resultCount: 1, resultType: 'domain' })
+          continue
+        }
         const inboundEdges = incomingByNode(node.id)
         if (inboundEdges.length === 0) {
           void launchNode(node)
@@ -1123,8 +1194,8 @@ export function ReconConsolePage() {
   const handleConnectGraphNodes = useCallback((from: string, to: string) => {
     if (from === to) return
     const edgeClass = getEdgeClass(from, to)
-    if (edgeClass === 'incompatible') {
-      setConnectionHint('Connection blocked: source output is not compatible with target input.')
+    if (edgeClass === 'invalid') {
+      setConnectionHint('Conexión bloqueada: el destino requiere un input que la fuente no produce.')
       return
     }
     // If the parent is already completed, its outputs are sitting in
@@ -1144,10 +1215,10 @@ export function ReconConsolePage() {
         delete nodeOutputRef.current[from]
       }
     }
-    if (edgeClass === 'domain-fallback') {
-      setConnectionHint('Connected with domain fallback: target runs on workspace domain if no compatible output is available.')
+    if (edgeClass === 'unrelated') {
+      setConnectionHint('Conectado, pero la fuente no produce ningún tipo que el destino consuma — el edge es decorativo.')
     } else {
-      setConnectionHint('Connected: direct output/input compatibility confirmed.')
+      setConnectionHint('Conectado: tipos compatibles.')
     }
     connectNodes(from, to)
   }, [connectNodes, getEdgeClass, graph.nodes, updateNode])
@@ -1180,8 +1251,8 @@ export function ReconConsolePage() {
     const fromNode = graph.nodes.find((n) => n.id === fromNodeId)
     if (!fromNode) return
     const mode = getToolCompatibility(fromNodeId, toToolName)
-    if (mode === 'incompatible') {
-      setConnectionHint('Suggested tool is incompatible with source output.')
+    if (mode === 'invalid') {
+      setConnectionHint('El tool sugerido no acepta el output de la fuente.')
       return
     }
     const nodeId = handleAddGraphNode(toToolName, fromNode.x + 220, fromNode.y + 20)
@@ -1311,6 +1382,10 @@ export function ReconConsolePage() {
         getToolCompatibility={getToolCompatibility}
         onAddToolAndLink={handleAddToolAndLink}
         onPresetChange={handlePresetChange}
+        chainHasInvalidNodes={chainHasInvalidNodes}
+        nodeValidationReasons={(nodeId) => nodeValidations[nodeId]?.reasons || []}
+        descriptorForTool={(toolName) => descriptorForTool(toolMap, toolName)}
+        onNodeOptionsChange={setNodeOptions}
       />
 
       {/* 3-Panel Layout */}

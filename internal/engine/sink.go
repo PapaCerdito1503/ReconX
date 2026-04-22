@@ -295,6 +295,7 @@ func (s *DBSink) AddParameter(ctx context.Context, p *models.Parameter) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO parameters (id, workspace_id, url, name, param_type, source, scan_job_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workspace_id, url, name, param_type) DO NOTHING
 	`, p.ID, p.WorkspaceID, p.URL, p.Name, p.ParamType, p.Source, p.ScanJobID, p.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("inserting parameter: %w", err)

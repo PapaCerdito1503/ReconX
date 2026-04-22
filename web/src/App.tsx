@@ -17,6 +17,7 @@ import { WorkflowsPage } from './pages/WorkflowsPage'
 import { ToolsPage } from './pages/ToolsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { AuthConfigPage } from './pages/AuthConfigPage'
+import { ManualRequestsPage } from './pages/ManualRequestsPage'
 import { ReconConsolePage } from './pages/ReconConsolePage'
 
 export default function App() {
@@ -49,6 +50,7 @@ export default function App() {
           <Route path="/workspace/:workspaceId/cloud" element={<CloudAssetsPage />} />
           <Route path="/workspace/:workspaceId/screenshots" element={<ScreenshotsPage />} />
           <Route path="/workspace/:workspaceId/auth" element={<AuthConfigPage />} />
+          <Route path="/workspace/:workspaceId/manual-requests" element={<ManualRequestsPage />} />
         </Route>
       </Routes>
     </BrowserRouter>

@@ -27,6 +27,10 @@ export interface ReconNode {
   resultType?: string
   resultCount?: number
   targetCount?: number
+  // Per-node option overrides. Keys match ToolDescriptor.options_schema[].key.
+  // Values are whatever the user picked from the form (string, number, bool).
+  // Sent to the backend as tool_overrides when the node launches.
+  options?: Record<string, unknown>
 }
 
 // URLKindFilter kept as an alias for backwards compat with existing callers,
@@ -76,6 +80,7 @@ interface ReconSessionStore {
   setEdgeFilter: (edgeId: string, filter: string[] | undefined) => void
   moveNode: (nodeId: string, x: number, y: number) => void
   updateNode: (nodeId: string, patch: Partial<ReconNode>) => void
+  setNodeOptions: (nodeId: string, options: Record<string, unknown>) => void
   setChainRunState: (runState: ChainRunState) => void
   startChain: () => void
   pauseChain: () => void
@@ -171,6 +176,12 @@ export const useReconSession = create<ReconSessionStore>((set) => ({
     graph: {
       ...s.graph,
       nodes: s.graph.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
+    },
+  })),
+  setNodeOptions: (nodeId, options) => set((s) => ({
+    graph: {
+      ...s.graph,
+      nodes: s.graph.nodes.map((n) => (n.id === nodeId ? { ...n, options } : n)),
     },
   })),
   setChainRunState: (runState) => set((s) => ({

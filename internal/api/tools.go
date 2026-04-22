@@ -2,106 +2,75 @@ package api
 
 import (
 	"net/http"
+
+	"reconx/internal/tools"
 )
 
 // ToolRegistryEntry describes a tool with its phase and I/O metadata.
+//
+// Accepts / Produces are flat strings derived from the descriptor's
+// Inputs / Outputs. They exist for frontend compatibility — the structured
+// contract (with filters, required flags, options schema) lives in
+// Descriptor.
 type ToolRegistryEntry struct {
-	Name      string   `json:"name"`
-	Phase     int      `json:"phase"`
-	PhaseName string   `json:"phase_name"`
-	Available bool     `json:"available"`
-	Accepts   []string `json:"accepts"`
-	Produces  []string `json:"produces"`
+	Name       string                `json:"name"`
+	Phase      int                   `json:"phase"`
+	PhaseName  string                `json:"phase_name"`
+	Available  bool                  `json:"available"`
+	Accepts    []string              `json:"accepts"`
+	Produces   []string              `json:"produces"`
+	Descriptor *tools.ToolDescriptor `json:"descriptor,omitempty"`
 }
 
-// toolMeta defines what each tool accepts and produces for interactive chaining.
-var toolMeta = map[string]struct {
-	Accepts  []string
-	Produces []string
-}{
-	// Phase 1 - Passive
-	"whois":        {Accepts: []string{"domain"}, Produces: []string{"whois"}},
-	"dns":          {Accepts: []string{"domain"}, Produces: []string{"dns"}},
-	"waybackurls":  {Accepts: []string{"domain"}, Produces: []string{"historical_urls"}},
-	"gau":          {Accepts: []string{"domain"}, Produces: []string{"historical_urls"}},
-
-	// Phase 2 - Subdomains
-	"subfinder":    {Accepts: []string{"domain"}, Produces: []string{"subdomains"}},
-	"crtsh":        {Accepts: []string{"domain"}, Produces: []string{"subdomains"}},
-	"amass":        {Accepts: []string{"domain"}, Produces: []string{"subdomains"}},
-	"puredns":      {Accepts: []string{"domain", "subdomains"}, Produces: []string{"subdomains"}},
-
-	// Phase 3 - Ports
-	"nmap":         {Accepts: []string{"subdomains"}, Produces: []string{"ports"}},
-	"shodan":       {Accepts: []string{"subdomains"}, Produces: []string{"ports"}},
-	"censys":       {Accepts: []string{"subdomains"}, Produces: []string{"ports"}},
-
-	// Phase 4 - Fingerprint
-	"httpx":        {Accepts: []string{"subdomains"}, Produces: []string{"technologies", "urls"}},
-	"waf_detect":   {Accepts: []string{"subdomains"}, Produces: []string{"classifications"}},
-	"ssl_analyze":  {Accepts: []string{"subdomains"}, Produces: []string{"classifications"}},
-	"classify":     {Accepts: []string{"subdomains"}, Produces: []string{"classifications"}},
-
-	// Phase 5 - Content
-	"katana":       {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"urls", "parameters"}},
-	"jsluice":      {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"urls", "secrets"}},
-	"secretfinder": {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"secrets"}},
-	"paramspider":  {Accepts: []string{"domain", "subdomains"}, Produces: []string{"parameters"}},
-	"ffuf":         {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"urls"}},
-	"feroxbuster":  {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"urls"}},
-	"cmseek":       {Accepts: []string{"domain", "subdomains"}, Produces: []string{"technologies"}},
-	"gowitness":    {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"screenshots"}},
-	"static-analysis": {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"secrets", "urls", "parameters"}},
-	"dynamic-browser": {Accepts: []string{"domain", "subdomains", "urls"}, Produces: []string{"html_forms", "urls"}},
-
-	// Phase 6 - Cloud
-	"bucket_enum":  {Accepts: []string{"domain", "subdomains"}, Produces: []string{"cloud_assets"}},
-	"gitdork":      {Accepts: []string{"domain"}, Produces: []string{"urls"}},
-	"js_secrets":   {Accepts: []string{"urls"}, Produces: []string{"secrets"}},
-
-	// Phase 7 - Vulns
-	"nuclei":       {Accepts: []string{"subdomains", "urls"}, Produces: []string{"vulnerabilities"}},
-}
-
-var phaseNames = map[int]string{
-	1: "Passive Recon",
-	2: "Subdomain Enumeration",
-	3: "Port Scanning",
-	4: "Fingerprinting",
-	5: "Content Discovery",
-	6: "Cloud & Secrets",
-	7: "Vulnerability Scanning",
-}
-
+// getToolRegistry returns the full tool catalog with structured descriptors.
+// Every registered runner is expected to implement DescribedTool — if one
+// doesn't, its entry still appears (for discoverability) but with empty
+// Accepts / Produces and no Descriptor, which flags a missing migration.
 func (s *Server) getToolRegistry(w http.ResponseWriter, r *http.Request) {
 	registered := s.Engine.RegisteredTools()
 	checkResults := s.Engine.CheckTools()
+	descriptors := s.Engine.DescribedRunners()
 
 	result := make(map[int][]ToolRegistryEntry)
 	for phase, toolNames := range registered {
 		for _, name := range toolNames {
-			meta, ok := toolMeta[name]
-			if !ok {
-				meta = struct {
-					Accepts  []string
-					Produces []string
-				}{Accepts: []string{"domain"}, Produces: []string{}}
-			}
-
-			// Use the tool's own Check() method — internal tools return nil (available),
-			// external tools check exec.LookPath
-			available := checkResults[name] == nil
-
-			result[phase] = append(result[phase], ToolRegistryEntry{
+			entry := ToolRegistryEntry{
 				Name:      name,
 				Phase:     phase,
-				PhaseName: phaseNames[phase],
-				Available: available,
-				Accepts:   meta.Accepts,
-				Produces:  meta.Produces,
-			})
+				Available: checkResults[name] == nil,
+			}
+
+			if desc, ok := descriptors[name]; ok {
+				d := desc
+				entry.Descriptor = &d
+				entry.PhaseName = desc.PhaseName
+				entry.Accepts = acceptsFromDescriptor(desc)
+				entry.Produces = producesFromDescriptor(desc)
+			}
+
+			result[phase] = append(result[phase], entry)
 		}
 	}
 
 	writeJSON(w, 200, result)
+}
+
+// acceptsFromDescriptor flattens the structured Inputs into the legacy
+// flat-string Accepts list the current frontend consumes.
+func acceptsFromDescriptor(d tools.ToolDescriptor) []string {
+	out := make([]string, 0, len(d.Inputs))
+	for _, in := range d.Inputs {
+		out = append(out, in.Type)
+	}
+	return out
+}
+
+// producesFromDescriptor flattens the structured Outputs into the legacy
+// flat-string Produces list.
+func producesFromDescriptor(d tools.ToolDescriptor) []string {
+	out := make([]string, 0, len(d.Outputs))
+	for _, o := range d.Outputs {
+		out = append(out, o.Type)
+	}
+	return out
 }

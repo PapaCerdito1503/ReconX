@@ -61,6 +61,27 @@ export const api = {
   listEndpointSchemas: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/endpoint-schemas${params}`),
   listHTMLForms: (wsId: string, params = '') => request<any>(`/workspaces/${wsId}/html-forms${params}`),
 
+  // Manual inputs — human-in-the-loop data: HTTP requests captured
+  // from Burp/cURL, flagged injection points, free-form annotations.
+  listManualRequests: (wsId: string) =>
+    request<any[]>(`/workspaces/${wsId}/manual-requests`),
+  createManualRequest: (wsId: string, data: any) =>
+    request<{ id: string }>(`/workspaces/${wsId}/manual-requests`, { method: 'POST', body: JSON.stringify(data) }),
+  deleteManualRequest: (wsId: string, reqId: string) =>
+    request<void>(`/workspaces/${wsId}/manual-requests/${reqId}`, { method: 'DELETE' }),
+  listInjectionPoints: (wsId: string) =>
+    request<any[]>(`/workspaces/${wsId}/injection-points`),
+  createInjectionPoint: (wsId: string, data: any) =>
+    request<{ id: string }>(`/workspaces/${wsId}/injection-points`, { method: 'POST', body: JSON.stringify(data) }),
+  deleteInjectionPoint: (wsId: string, ipId: string) =>
+    request<void>(`/workspaces/${wsId}/injection-points/${ipId}`, { method: 'DELETE' }),
+  listAnnotations: (wsId: string, params = '') =>
+    request<any[]>(`/workspaces/${wsId}/annotations${params}`),
+  createAnnotation: (wsId: string, data: any) =>
+    request<{ id: string }>(`/workspaces/${wsId}/annotations`, { method: 'POST', body: JSON.stringify(data) }),
+  deleteAnnotation: (wsId: string, annId: string) =>
+    request<void>(`/workspaces/${wsId}/annotations/${annId}`, { method: 'DELETE' }),
+
   // Auth Credentials
   listAuth: (wsId: string) => request<any[]>(`/workspaces/${wsId}/auth`),
   createAuth: (wsId: string, data: any) =>
@@ -122,6 +143,59 @@ export interface TargetFilter {
   url_ids?: string[]
 }
 
+export interface InputFilter {
+  kinds?: string[]
+  alive_only?: boolean
+  min_severity?: string
+  sources?: string[]
+}
+
+export interface InputContract {
+  type: string
+  required: boolean
+  min_count?: number
+  filter?: InputFilter
+  notes?: string
+}
+
+export interface OutputContract {
+  type: string
+  notes?: string
+}
+
+export interface OptionField {
+  key: string
+  display_name: string
+  type: string
+  default?: unknown
+  min?: number
+  max?: number
+  enum_values?: string[]
+  description?: string
+  advanced?: boolean
+}
+
+export interface ToolRequirements {
+  binary?: string
+  requires_internet?: boolean
+  requires_auth?: boolean
+  wordlists?: string[]
+  api_keys?: string[]
+}
+
+export interface ToolDescriptor {
+  name: string
+  display_name: string
+  phase: number
+  phase_name: string
+  risk: 'passive' | 'active' | 'intrusive' | 'offensive'
+  inputs: InputContract[]
+  outputs: OutputContract[]
+  requirements: ToolRequirements
+  execution: 'batch' | 'per-target' | 'interactive'
+  options_schema?: OptionField[]
+}
+
 export interface ToolRegistryEntry {
   name: string
   phase: number
@@ -129,4 +203,5 @@ export interface ToolRegistryEntry {
   available: boolean
   accepts: string[]
   produces: string[]
+  descriptor?: ToolDescriptor
 }

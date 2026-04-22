@@ -91,6 +91,24 @@ func (s *Server) NewRouter() *chi.Mux {
 						r.Post("/test", s.testAuthCredential)
 					})
 				})
+
+				// Manual inputs (human-in-the-loop): captured requests,
+				// marked injection points, free-form annotations.
+				r.Route("/manual-requests", func(r chi.Router) {
+					r.Get("/", s.listManualRequests)
+					r.Post("/", s.createManualRequest)
+					r.Delete("/{reqId}", s.deleteManualRequest)
+				})
+				r.Route("/injection-points", func(r chi.Router) {
+					r.Get("/", s.listInjectionPoints)
+					r.Post("/", s.createInjectionPoint)
+					r.Delete("/{ipId}", s.deleteInjectionPoint)
+				})
+				r.Route("/annotations", func(r chi.Router) {
+					r.Get("/", s.listAnnotations)
+					r.Post("/", s.createAnnotation)
+					r.Delete("/{annId}", s.deleteAnnotation)
+				})
 			})
 		})
 

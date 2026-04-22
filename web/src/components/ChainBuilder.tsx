@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, typ
 import { clsx } from 'clsx'
 import { Play, Pause, RotateCcw, Link2, Trash2, Filter, RefreshCw, Plus, Minus, Maximize2, ChevronUp, ChevronDown } from 'lucide-react'
 import type { ChainRunState, NodeStatus, ReconEdge, ReconNode } from '../store/reconSession'
-import type { ToolRegistryEntry } from '../api/client'
+import type { ToolDescriptor, ToolRegistryEntry } from '../api/client'
 import { filterRegistry, hasFiltersFor } from '../utils/filterRegistry'
+import { riskStyle } from '../utils/riskLevel'
+import { NodeOptionsPanel } from './NodeOptionsPanel'
 import { PresetSelector } from './PresetSelector'
 
 interface Props {
@@ -27,10 +29,21 @@ interface Props {
   onResume: () => void
   onReset: () => void
   connectionHint?: string | null
-  getEdgeClass?: (fromNodeId: string, toNodeId: string) => 'direct' | 'domain-fallback' | 'incompatible'
-  getToolCompatibility?: (fromNodeId: string, toToolName: string) => 'direct' | 'domain-fallback' | 'incompatible'
+  getEdgeClass?: (fromNodeId: string, toNodeId: string) => 'valid' | 'unrelated' | 'invalid'
+  getToolCompatibility?: (fromNodeId: string, toToolName: string) => 'valid' | 'unrelated' | 'invalid'
   onAddToolAndLink?: (fromNodeId: string, toToolName: string) => void
   onPresetChange?: (toolOverrides: Record<string, any>) => void
+  // chainHasInvalidNodes = any node in the canvas has at least one required
+  // input unsatisfied. The Run button refuses to start while this is true.
+  chainHasInvalidNodes?: boolean
+  // nodeValidationReasons returns Spanish explanations for why a given node
+  // is invalid (empty slice when valid). Rendered as a tooltip on the node.
+  nodeValidationReasons?: (nodeId: string) => string[]
+  // descriptorForTool is the bridge between a node's toolName and its
+  // full ToolDescriptor. Used by the options panel to render the form.
+  // Undefined when the runner hasn't been migrated to the new framework.
+  descriptorForTool?: (toolName: string) => ToolDescriptor | null
+  onNodeOptionsChange?: (nodeId: string, options: Record<string, unknown>) => void
 }
 
 const statusClass: Record<NodeStatus, string> = {
@@ -63,6 +76,10 @@ export function ChainBuilder({
   getToolCompatibility,
   onAddToolAndLink,
   onPresetChange,
+  chainHasInvalidNodes,
+  nodeValidationReasons,
+  descriptorForTool,
+  onNodeOptionsChange,
 }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null)
   // Inner transformed/sized layer. All node coordinates live in its
@@ -221,11 +238,11 @@ export function ChainBuilder({
       .filter((n) => n.id !== selectedSourceNodeId)
       .filter((n) => !edges.some((e) => e.from === selectedSourceNodeId && e.to === n.id))
       .map((n) => {
-        const kind = getEdgeClass?.(selectedSourceNodeId, n.id) || 'incompatible'
+        const kind = getEdgeClass?.(selectedSourceNodeId, n.id) || 'invalid'
         return { node: n, kind }
       })
-      .filter((x) => x.kind !== 'incompatible')
-      .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'direct' ? -1 : 1))
+      .filter((x) => x.kind !== 'invalid')
+      .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'valid' ? -1 : 1))
   }, [selectedSourceNodeId, nodes, edges, getEdgeClass])
   const globalToolSuggestions = useMemo(() => {
     if (!selectedSourceNodeId || !getToolCompatibility) return []
@@ -233,8 +250,8 @@ export function ChainBuilder({
     return toolList
       .filter((t) => t.name !== sourceTool)
       .map((t) => ({ tool: t, kind: getToolCompatibility(selectedSourceNodeId, t.name) }))
-      .filter((x) => x.kind !== 'incompatible')
-      .sort((a, b) => (a.kind === b.kind ? a.tool.name.localeCompare(b.tool.name) : a.kind === 'direct' ? -1 : 1))
+      .filter((x) => x.kind !== 'invalid')
+      .sort((a, b) => (a.kind === b.kind ? a.tool.name.localeCompare(b.tool.name) : a.kind === 'valid' ? -1 : 1))
   }, [selectedSourceNodeId, getToolCompatibility, toolList, nodeMap])
 
   const beginNodeDrag = (e: MouseEvent, node: ReconNode) => {
@@ -325,7 +342,11 @@ export function ChainBuilder({
           )}
           <button
             onClick={runState === 'paused' ? onResume : onStart}
-            className="px-2.5 py-1 rounded bg-accent/15 border border-accent/25 text-accent text-[10px] font-mono hover:bg-accent/25"
+            disabled={!!chainHasInvalidNodes && runState !== 'paused'}
+            title={chainHasInvalidNodes
+              ? 'La cadena tiene uno o más nodos con inputs requeridos sin satisfacer. Corrige las conexiones marcadas en rojo antes de ejecutar.'
+              : undefined}
+            className="px-2.5 py-1 rounded bg-accent/15 border border-accent/25 text-accent text-[10px] font-mono hover:bg-accent/25 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <span className="inline-flex items-center gap-1">{runState === 'paused' ? <Play size={11} /> : <Play size={11} />}{runState === 'paused' ? 'Resume' : 'Run Chain'}</span>
           </button>
@@ -360,7 +381,17 @@ export function ChainBuilder({
             space between the last tool and the bottom" effect. */}
         <div className="border-r border-border">
           <div className="p-2 space-y-1 overflow-y-auto max-h-[520px]">
-          <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1">Tool Catalog</div>
+          <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1">Sources</div>
+          <div
+            draggable
+            onDragStart={(e) => handlePaletteDragStart(e, '__workspace__')}
+            className="px-2 py-1.5 rounded border border-accent/40 hover:border-accent/60 hover:bg-accent/5 cursor-grab active:cursor-grabbing bg-accent/[0.03]"
+            title="Arrastra al canvas. Produce el dominio del workspace — conéctalo a tools que requieren 'domain'."
+          >
+            <div className="text-[11px] font-mono text-accent">Workspace Target</div>
+            <div className="text-[9px] font-mono text-muted">produces: domain</div>
+          </div>
+          <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1 pt-1">Tool Catalog</div>
           {groupedTools.map((group) => {
             const isCollapsed = collapsedPhases.has(group.phase)
             return (
@@ -376,18 +407,28 @@ export function ChainBuilder({
                   </span>
                   <span className="text-muted/60">{group.tools.length}</span>
                 </button>
-                {!isCollapsed && group.tools.map((tool) => (
+                {!isCollapsed && group.tools.map((tool) => {
+                  const risk = riskStyle(tool.descriptor?.risk)
+                  return (
                   <div
                     key={tool.name}
                     draggable
                     onDragStart={(e) => handlePaletteDragStart(e, tool.name)}
                     className="px-2 py-1.5 rounded border border-border hover:border-accent/40 hover:bg-raised/50 cursor-grab active:cursor-grabbing"
-                    title="Drag to canvas"
+                    title={risk ? `${tool.name} — ${risk.tooltip}` : 'Drag to canvas'}
                   >
-                    <div className="text-[11px] font-mono text-heading">{tool.name}</div>
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="text-[11px] font-mono text-heading truncate">{tool.name}</div>
+                      {risk && (
+                        <span className={clsx('text-[8px] font-mono uppercase px-1 rounded border', risk.badgeClass)}>
+                          {risk.label}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[9px] font-mono text-muted">{tool.phase_name}</div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             )
           })}
@@ -478,14 +519,21 @@ export function ChainBuilder({
             const c2x = x2 - Math.max(30, (x2 - x1) / 2)
             const d = `M ${x1},${y1} C ${c1x},${y1} ${c2x},${y2} ${x2},${y2}`
             const colorClass =
-              edgeClass === 'direct'
+              edgeClass === 'valid'
                 ? 'text-completed/70'
-                : edgeClass === 'domain-fallback'
+                : edgeClass === 'unrelated'
                   ? 'text-medium/70'
                   : 'text-failed/70'
+            const edgeTitle =
+              edgeClass === 'valid'
+                ? 'Conexión válida: los tipos producidos por la fuente coinciden con un input del destino.'
+                : edgeClass === 'unrelated'
+                  ? 'Conexión permitida pero decorativa: la fuente no produce ningún tipo que el destino consuma.'
+                  : 'Conexión inválida: el destino tiene un input requerido que la fuente no produce.'
             const isSelected = selected?.kind === 'edge' && selected.id === edge.id
               return (
                 <g key={edge.id} style={{ pointerEvents: 'auto' }}>
+                  <title>{edgeTitle}</title>
                   {/* Invisible thick path acts as a hit target — real stroke is thin. */}
                   <path d={d} stroke="transparent" strokeWidth="14" fill="none" style={{ cursor: 'pointer' }}
                     onClick={(e) => { e.stopPropagation(); setSelected({ kind: 'edge', id: edge.id }) }}
@@ -507,10 +555,10 @@ export function ChainBuilder({
               const d = `M ${x1},${y1} C ${c1x},${y1} ${c2x},${y2} ${x2},${y2}`
               const previewKind = hoveredTargetNodeId && getEdgeClass
                 ? getEdgeClass(linkDragSourceId, hoveredTargetNodeId)
-                : 'direct'
-              const previewClass = previewKind === 'incompatible'
+                : 'valid'
+              const previewClass = previewKind === 'invalid'
                 ? 'text-failed/60'
-                : previewKind === 'domain-fallback'
+                : previewKind === 'unrelated'
                   ? 'text-medium/60'
                   : 'text-completed/70'
               return <path d={d} stroke="currentColor" strokeWidth="2" strokeDasharray="5 4" fill="none" className={previewClass} />
@@ -614,20 +662,27 @@ export function ChainBuilder({
             const compatClass = isOther ? getEdgeClass?.(selectedSourceNodeId!, node.id) : undefined
             const isHovered = hoveredTargetNodeId === node.id
             const isSelectedNode = selected?.kind === 'node' && selected.id === node.id
+            const invalidReasons = nodeValidationReasons?.(node.id) || []
+            const isInvalid = invalidReasons.length > 0
             return (
             <div
               key={node.id}
               className={clsx(
                 'absolute w-[140px] rounded-md border shadow-sm select-none transition-shadow',
                 statusClass[node.status],
-                isOther && compatClass === 'incompatible' && 'opacity-35',
-                isOther && compatClass === 'direct' && 'ring-1 ring-completed/50 bg-completed/5',
-                isOther && compatClass === 'domain-fallback' && 'ring-1 ring-medium/50 bg-medium/5',
+                isOther && compatClass === 'invalid' && 'opacity-35',
+                isOther && compatClass === 'valid' && 'ring-1 ring-completed/50 bg-completed/5',
+                isOther && compatClass === 'unrelated' && 'ring-1 ring-medium/50 bg-medium/5',
                 isHovered && 'ring-2 ring-accent/60 shadow-md shadow-accent/20',
                 isSelectedNode && 'ring-2 ring-accent shadow-md shadow-accent/30',
+                // Red ring + tooltip when the node has required inputs unsatisfied
+                // by its current parents. Takes precedence over the hover/select
+                // rings because "can't run" is more urgent than "focused".
+                isInvalid && 'ring-2 ring-failed/70',
                 // Dashed outline on compatible nodes during link drag for larger visual target
-                linkDragSourceId && !isSource && compatClass && compatClass !== 'incompatible' && !isHovered && 'ring-1 ring-dashed ring-accent/30'
+                linkDragSourceId && !isSource && compatClass && compatClass !== 'invalid' && !isHovered && 'ring-1 ring-dashed ring-accent/30'
               )}
+              title={isInvalid ? invalidReasons.join('\n') : undefined}
               style={{ left: node.x, top: node.y }}
               onClick={(e) => { e.stopPropagation(); setSelected({ kind: 'node', id: node.id }) }}
               // Whole-node drop zone for edge connections
@@ -654,7 +709,12 @@ export function ChainBuilder({
                 className="px-2 py-1 border-b border-border/40 cursor-move flex items-center justify-between"
                 onMouseDown={(ev) => beginNodeDrag(ev, node)}
               >
-                <span className="text-[10px] font-mono truncate">{node.toolName}</span>
+                <span className={clsx(
+                  'text-[10px] font-mono truncate',
+                  node.toolName === '__workspace__' && 'text-accent'
+                )}>
+                  {node.toolName === '__workspace__' ? 'Workspace Target' : node.toolName}
+                </span>
                 <div className="flex items-center gap-1">
                   {/* Re-run button: visible when the node finished (completed/failed) and
                       a handler is wired. Re-executes the tool with the same inputs. */}
@@ -709,6 +769,24 @@ export function ChainBuilder({
             its own height so long connection lists don't inflate the column. */}
         <div className="border-l border-border">
           <div className="p-2 space-y-1 overflow-y-auto max-h-[520px]">
+          {/* Node options panel — visible whenever a single node is selected.
+              Auto-generated from the tool's OptionsSchema; edits propagate
+              to the store via onNodeOptionsChange and ship with the scan. */}
+          {selected?.kind === 'node' && descriptorForTool && onNodeOptionsChange && (() => {
+            const node = nodeMap.get(selected.id)
+            if (!node || node.toolName === '__workspace__') return null
+            const desc = descriptorForTool(node.toolName)
+            if (!desc) return null
+            return (
+              <div className="rounded border border-border bg-raised/30 mb-2">
+                <NodeOptionsPanel
+                  descriptor={desc}
+                  values={node.options}
+                  onChange={(v) => onNodeOptionsChange(node.id, v)}
+                />
+              </div>
+            )
+          })()}
           <div className="text-[10px] font-mono text-muted uppercase tracking-wider px-1">Connections</div>
           {selectedSourceNodeId && (
             <div className="px-2 py-1.5 rounded border border-border bg-raised/30 mb-2">
@@ -721,14 +799,16 @@ export function ChainBuilder({
               ) : (
                 <div className="space-y-1">
                   {suggestedTargets.slice(0, 8).map(({ node, kind }) => (
-                    <div key={node.id} className="flex items-center justify-between gap-2">
+                    <div key={node.id} className="flex items-center justify-between gap-2" title={kind === 'valid'
+                      ? 'Conexión válida: tipos compatibles entre fuente y destino.'
+                      : 'Conexión permitida pero decorativa: la fuente no produce ningún tipo que el destino consuma.'}>
                       <div className="min-w-0">
                         <div className="text-[10px] font-mono text-text truncate">{node.toolName}</div>
                         <div className={clsx(
                           'text-[9px] font-mono',
-                          kind === 'direct' ? 'text-completed' : 'text-medium'
+                          kind === 'valid' ? 'text-completed' : 'text-medium'
                         )}>
-                          {kind === 'direct' ? 'direct' : 'domain fallback'}
+                          {kind === 'valid' ? 'valid' : 'unrelated'}
                         </div>
                       </div>
                       <button
@@ -749,11 +829,13 @@ export function ChainBuilder({
                 ) : (
                   <div className="space-y-1">
                     {globalToolSuggestions.slice(0, 10).map(({ tool, kind }) => (
-                      <div key={tool.name} className="flex items-center justify-between gap-2">
+                      <div key={tool.name} className="flex items-center justify-between gap-2" title={kind === 'valid'
+                        ? 'Conexión válida: tipos compatibles entre fuente y destino.'
+                        : 'Conexión permitida pero decorativa: la fuente no produce ningún tipo que el destino consuma.'}>
                         <div className="min-w-0">
                           <div className="text-[10px] font-mono text-text truncate">{tool.name}</div>
-                          <div className={clsx('text-[9px] font-mono', kind === 'direct' ? 'text-completed' : 'text-medium')}>
-                            {kind === 'direct' ? 'direct' : 'domain fallback'}
+                          <div className={clsx('text-[9px] font-mono', kind === 'valid' ? 'text-completed' : 'text-medium')}>
+                            {kind === 'valid' ? 'valid' : 'unrelated'}
                           </div>
                         </div>
                         <button
@@ -775,19 +857,24 @@ export function ChainBuilder({
           {edges.map((edge) => {
             const from = nodeMap.get(edge.from)?.toolName || edge.from
             const to = nodeMap.get(edge.to)?.toolName || edge.to
-            const edgeClass = getEdgeClass?.(edge.from, edge.to) || 'direct'
-            const edgeLabel = edgeClass === 'direct'
-              ? 'direct'
-              : edgeClass === 'domain-fallback'
-                ? 'domain fallback'
-                : 'incompatible'
-            const edgeLabelClass = edgeClass === 'direct'
+            const edgeClass = getEdgeClass?.(edge.from, edge.to) || 'valid'
+            const edgeLabel = edgeClass === 'valid'
+              ? 'valid'
+              : edgeClass === 'unrelated'
+                ? 'unrelated'
+                : 'invalid'
+            const edgeLabelClass = edgeClass === 'valid'
               ? 'text-completed'
-              : edgeClass === 'domain-fallback'
+              : edgeClass === 'unrelated'
                 ? 'text-medium'
                 : 'text-failed'
+            const edgeTitle = edgeClass === 'valid'
+              ? 'Conexión válida: los tipos producidos por la fuente coinciden con un input del destino.'
+              : edgeClass === 'unrelated'
+                ? 'Conexión permitida pero decorativa: la fuente no produce ningún tipo que el destino consuma.'
+                : 'Conexión inválida: el destino tiene un input requerido que la fuente no produce.'
             return (
-              <div key={edge.id} className="px-2 py-1.5 rounded border border-border bg-deep/30">
+              <div key={edge.id} className="px-2 py-1.5 rounded border border-border bg-deep/30" title={edgeTitle}>
                 <div className="text-[10px] font-mono text-text truncate">{from}{' -> '}{to}</div>
                 <div className={`text-[9px] font-mono mt-0.5 ${edgeLabelClass}`}>{edgeLabel}</div>
                 <button

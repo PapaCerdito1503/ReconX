@@ -14,6 +14,7 @@ import (
 	"reconx/internal/config"
 	"reconx/internal/httpkit"
 	"reconx/internal/models"
+	"reconx/internal/tools"
 	"reconx/internal/workflow"
 )
 
@@ -829,9 +830,24 @@ func (e *Engine) CheckTools() map[string]error {
 // RegisteredTools returns a list of all registered tool names grouped by phase.
 func (e *Engine) RegisteredTools() map[int][]string {
 	result := make(map[int][]string)
-	for phaseID, tools := range e.tools {
-		for _, t := range tools {
+	for phaseID, runners := range e.tools {
+		for _, t := range runners {
 			result[int(phaseID)] = append(result[int(phaseID)], t.Name())
+		}
+	}
+	return result
+}
+
+// DescribedRunners returns the structured ToolDescriptor for every registered
+// runner that implements DescribedTool. Callers merge this with legacy
+// metadata to build the /api/v1/tools response during the migration window.
+func (e *Engine) DescribedRunners() map[string]tools.ToolDescriptor {
+	result := make(map[string]tools.ToolDescriptor)
+	for _, runners := range e.tools {
+		for _, r := range runners {
+			if desc, ok := AsDescribedTool(r); ok {
+				result[r.Name()] = desc
+			}
 		}
 	}
 	return result
