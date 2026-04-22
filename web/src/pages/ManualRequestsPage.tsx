@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { api } from '../api/client'
 import { parseCurl, parseRawHTTP } from '../utils/httpParser'
@@ -25,7 +25,7 @@ export function ManualRequestsPage() {
   const [loading, setLoading] = useState(false)
   const [showAddModal, setShowAddModal] = useState(false)
 
-  const load = async () => {
+  const load = useCallback(async () => {
     if (!workspaceId) return
     setLoading(true)
     try {
@@ -35,9 +35,9 @@ export function ManualRequestsPage() {
       setRows([])
     }
     setLoading(false)
-  }
+  }, [workspaceId])
 
-  useEffect(() => { load() }, [workspaceId])
+  useEffect(() => { load() }, [load])
 
   const handleDelete = async (id: string) => {
     if (!workspaceId) return

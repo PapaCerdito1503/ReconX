@@ -86,18 +86,39 @@ export function parseRawHTTP(input: string): ParsedRequest | null {
   const method = match[1].toUpperCase()
   const path = match[2]
 
+  // Header names per RFC 7230 are tokens: ALPHA / DIGIT / any of !#$%&'*+-.^_`|~
+  // We reject anything else as a header line to catch JSON/XML bodies pasted
+  // without a blank separator — their content has ":" but the prefix before
+  // it has characters (braces, brackets, quotes) that can't appear in a name.
+  const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/
+
   const headers: Record<string, string> = {}
   let i = 1
+  let sawBlankLine = false
   for (; i < lines.length; i++) {
     const line = lines[i]
-    if (line.trim() === '') { i++; break }
+    if (line.trim() === '') { sawBlankLine = true; i++; break }
     const idx = line.indexOf(':')
-    if (idx > 0) {
-      headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+    const name = idx > 0 ? line.slice(0, idx).trim() : ''
+    if (idx > 0 && HEADER_NAME_RE.test(name)) {
+      headers[name] = line.slice(idx + 1).trim()
+    } else {
+      // Non-blank line that isn't a valid header — the user probably forgot
+      // the blank line between headers and body. Fail loudly so the modal
+      // surfaces the mistake instead of silently dropping the body.
+      return null
     }
   }
 
-  const body = i < lines.length ? lines.slice(i).join('\n').trim() : undefined
+  // If there are lines left after the header block but we never saw a blank
+  // separator, the input is malformed in a way that would silently drop the
+  // body. Refuse to guess.
+  if (!sawBlankLine && i < lines.length) return null
+
+  // Collapse empty trailing body to undefined so callers don't persist "" as
+  // a body_type-less empty body.
+  const rawBody = i < lines.length ? lines.slice(i).join('\n').trim() : ''
+  const body = rawBody === '' ? undefined : rawBody
 
   const host = headers['Host'] || headers['host']
   if (!host) return null

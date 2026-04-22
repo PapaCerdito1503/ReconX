@@ -89,6 +89,7 @@ func (p *ParamSpiderRunner) Descriptor() tools.ToolDescriptor {
 	}
 	d.Outputs = []tools.OutputContract{
 		{Type: "parameters", Notes: "Parameters mined from Wayback archives."},
+		{Type: "urls", Notes: "URLs carrying those parameters (stored as discovered_urls)."},
 	}
 	d.Requirements = tools.ToolRequirements{Binary: "paramspider", RequiresInternet: true}
 	d.Execution = tools.ExecBatch

@@ -1186,10 +1186,17 @@ export function ReconConsolePage() {
   }, [workspaceId, selectedIds, selectedDataType, steps, addStep, setState, updateStep, toolOverrides])
 
   const handleAddGraphNode = useCallback((toolName: string, x: number, y: number) => {
+    // Workspace Target is a virtual source — only one makes sense per chain.
+    // Adding a second would create ambiguous "which domain?" semantics even
+    // though both would just produce the same workspace.domain.
+    if (toolName === WORKSPACE_NODE_TOOL && graph.nodes.some((n) => n.toolName === WORKSPACE_NODE_TOOL)) {
+      setConnectionHint('Ya hay un Workspace Target en el canvas. Solo puede haber uno.')
+      return ''
+    }
     const nodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
     addNode({ id: nodeId, toolName, x, y })
     return nodeId
-  }, [addNode])
+  }, [addNode, graph.nodes])
 
   const handleConnectGraphNodes = useCallback((from: string, to: string) => {
     if (from === to) return

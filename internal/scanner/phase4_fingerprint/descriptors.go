@@ -17,8 +17,7 @@ func (h *HTTPXRunner) Descriptor() tools.ToolDescriptor {
 	d.Risk = tools.RiskActive
 	d.Inputs = []tools.InputContract{{Type: "subdomains", Required: true}}
 	d.Outputs = []tools.OutputContract{
-		{Type: "subdomains", Notes: "Marks hosts as alive and records probed URL."},
-		{Type: "urls", Notes: "Base URLs (scheme://host[:port]) for responsive targets."},
+		{Type: "subdomains", Notes: "Marks hosts as alive; does not write new rows."},
 		{Type: "technologies", Notes: "Tech stack detected via Wappalyzer fingerprints."},
 	}
 	d.Requirements = tools.ToolRequirements{Binary: "httpx", RequiresInternet: true}
